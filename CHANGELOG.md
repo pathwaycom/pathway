@@ -10,6 +10,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 - A pipeline reading from `pw.io.python.read` no longer crashes with `Fatal Python error` when it is stopped by SIGTERM, Ctrl+C or an error: `pw.run` now returns only after the connector has stopped using the interpreter.
+- `pw.xpacks.llm.document_store.DocumentStore.inputs_query` with `return_status=True` now reports each document's own `_indexing_status` when `metadata_filter` or `filepath_globpattern` is set. Previously the filtered documents could be paired with the statuses of other documents, so, for example, a file that was never indexed could be reported as `INDEXED`. This affected the `/v1/inputs` and `/v2/list_documents` endpoints and `RAGClient.list_documents` when used with filters.
 
 ## [0.34.0] - 2026-12-08
 
