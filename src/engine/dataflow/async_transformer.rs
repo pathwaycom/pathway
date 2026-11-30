@@ -31,10 +31,11 @@
 /// - extraction of a true row key and enriching the stream with input values from `values_currently_processed`.
 /// - creation of the forgetting stream using the key and input values retrieved earlier.
 ///   The time is moved to the next retraction time so that it is easy to filter out forgetting entries later.
+/// - discarding results whose task is no longer current for the input key.
 /// - grouping of the stream as batches (`consolidate_for_output`)
-/// - keeping only the last entry (with greatest `seq_id`) for each key in each batch.
-///   Having more entries for a single (key, time) pair would result in inconsistency in upserting later.
-///   The final produced entry for some (key, time) pairs could not be the one with the greatest `seq_id`.
+/// - keeping one entry for each key in each batch, preferring insertions over deletions
+///   and then the greatest `seq_id`. Multiple entries for a (key, time) pair would make
+///   the upsert inconsistent.
 /// - upsert operator with persistence. Upsert is there to avoid recomputation for deletions. Without upserting,
 ///   there could be problems with inconsistency as the `AsyncTransformer` can be non-deterministic.
 ///   Persistence is there to be able to update values computed in previous runs.
@@ -47,6 +48,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use differential_dataflow::input::InputSession;
+use differential_dataflow::operators::arrange::upsert::arrange_from_upsert;
+use differential_dataflow::operators::JoinCore;
+use differential_dataflow::trace::implementations::ord::OrdValBatch;
+use differential_dataflow::trace::implementations::spine_fueled::Spine;
 use differential_dataflow::{AsCollection, Collection};
 use timely::dataflow::operators::{Exchange, Inspect, Map};
 use timely::progress::Timestamp as _;
@@ -63,8 +68,8 @@ use crate::engine::{
 
 use super::maybe_total::MaybeTotalScope;
 use super::operators::output::ConsolidateForOutput;
-use super::operators::{MapWrapped, MaybeTotal, Reshard};
-use super::{DataflowGraphInner, MaybePersist, Table, Tuple};
+use super::operators::{ArrangeWithTypes, MapWrapped, MaybeTotal, Reshard};
+use super::{ArrangedByKey, DataflowGraphInner, FilterOutForgetting, MaybePersist, Table, Tuple};
 
 struct AsyncTransformerSession {
     input_session: InputSession<Timestamp, (Key, Value, i64), isize>,
@@ -187,20 +192,22 @@ fn run_output_connector<S>(
     graph: &mut DataflowGraphInner<S>,
     table_handle: TableHandle,
     column_paths: Vec<ColumnPath>,
-    python_input_values: &Collection<S, (Key, Tuple, Value, i64)>,
+    python_input_values: &Collection<S, (Key, Tuple, Value, (i64, Key))>,
     mut callbacks: SubscribeCallbacks,
     values_currently_processed: Rc<RefCell<HashMap<Key, (Key, Tuple)>>>,
     skip_errors: bool,
-) -> Result<()>
+) -> Result<Collection<S, (Key, Tuple)>>
 where
     S: MaybeTotalScope<MaybeTotalTimestamp = Timestamp>,
 {
     let forgetting_stream = python_input_values
         .inner
-        .map(move |((key, input_values, _values, _seq_id), time, diff)| {
-            // move time to retraction time so that it can be filtered out easily later
-            ((key, input_values), time.next_retraction_time(), diff)
-        })
+        .map(
+            move |((key, input_values, _values, _sequence_and_task), time, diff)| {
+                // move time to retraction time so that it can be filtered out easily later
+                ((key, input_values), time.next_retraction_time(), diff)
+            },
+        )
         .as_collection()
         .negate();
 
@@ -211,10 +218,14 @@ where
         false,
     )));
 
+    // The assigned task ids are also used to identify the current input
+    // generation, while the persisted input stream keeps its original format.
+    let assigned_requests = Rc::new(RefCell::new(None));
     let logic = {
         let max_time_in_original_stream = max_time_in_original_stream.clone();
+        let assigned_requests = assigned_requests.clone();
         move |graph: &mut DataflowGraphInner<S>, collection: Collection<S, (Key, Tuple)>| {
-            Ok(collection
+            let assigned = collection
                 .inner
                 .exchange(|_data| 0) // Move all data to worker 0 to compute max time present in data.
                 // Currently async transformer is run only on worker 0 so it is not a bottleneck.
@@ -258,7 +269,9 @@ where
                         None
                     }
                 })
-                .as_collection())
+                .as_collection();
+            *assigned_requests.borrow_mut() = Some(assigned.clone());
+            Ok(assigned)
         }
     };
 
@@ -290,7 +303,96 @@ where
         None,
         None,
         logic,
-    )
+    )?;
+    let assigned = assigned_requests
+        .borrow_mut()
+        .take()
+        .expect("subscribe logic assigns task ids");
+    Ok(assigned)
+}
+
+fn keep_current_results<S>(
+    assigned_requests: &Collection<S, (Key, Tuple)>,
+    values: &Collection<S, (Key, Tuple, Value, (i64, Key))>,
+) -> Collection<S, (Key, Tuple, Value, i64)>
+where
+    S: MaybeTotalScope<MaybeTotalTimestamp = Timestamp>,
+{
+    // Track the most recent insertion for each input key. Unlike the
+    // completion stream, these events retain the original input timestamps.
+    // A same-batch replacement keeps its insertion, regardless of diff order.
+    let request_updates = assigned_requests
+        .consolidate_for_output(false)
+        .flat_map(|batch| {
+            let mut updates: HashMap<Key, Option<Key>> = HashMap::new();
+            for ((key, tuple), diff) in batch.data {
+                if diff == 1 {
+                    let task_id = tuple
+                        .last()
+                        .expect("assigned task id is present")
+                        .as_pointer()
+                        .expect("assigned task id is a pointer");
+                    updates.insert(key, Some(task_id));
+                } else {
+                    assert_eq!(diff, -1);
+                    updates.entry(key).or_insert(None);
+                }
+            }
+            updates
+                .into_iter()
+                .map(move |(key, task_id)| (key, task_id, batch.time))
+        });
+    let active_requests = arrange_from_upsert::<
+        S,
+        Spine<Rc<OrdValBatch<Key, Key, S::Timestamp, isize>>>,
+    >(&request_updates, "AsyncTransformer: Current task")
+    .as_collection(|key, task_id| {
+        (
+            Key::for_values(&[Value::Pointer(*key), Value::Pointer(*task_id)]),
+            *key,
+        )
+    });
+
+    // Ignore completions for deleted or superseded rows. Deletion callbacks
+    // remain in `values` for the forgetting stream, but the input's pending
+    // stream already removes deleted rows from the output.
+    let completed = values
+        .inner
+        .flat_map(
+            |((key, _input_values, value, (seq_id, task_id)), time, diff)| {
+                if diff != 1 {
+                    return None;
+                }
+                Some((
+                    (
+                        Key::for_values(&[Value::Pointer(key), Value::Pointer(task_id)]),
+                        (value, seq_id),
+                    ),
+                    time,
+                    diff,
+                ))
+            },
+        )
+        .as_collection();
+    // Accepted results are retained by the upsert below. Forget each
+    // completion from the join so completed tasks do not accumulate there.
+    let forget_completed = completed
+        .inner
+        .map(|(data, time, diff)| (data, time.next_retraction_time(), -diff))
+        .as_collection();
+    let completed = completed.concat(&forget_completed);
+    let active: ArrangedByKey<S, Key, Key> =
+        active_requests.arrange_named("AsyncTransformer: Active tasks");
+    let completed: ArrangedByKey<S, Key, (Value, i64)> =
+        completed.arrange_named("AsyncTransformer: Completed tasks");
+    active
+        .join_core(
+            &completed,
+            |_task: &Key, key: &Key, (value, seq_id): &(Value, i64)| {
+                std::iter::once((*key, Tuple::Zero, value.clone(), *seq_id))
+            },
+        )
+        .filter_out_forgetting()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -337,12 +439,16 @@ where
                     .remove(&task_id)
                     .expect("task_id has to be present");
 
-                ((input_key, input_values, values, seq_id), time, diff)
+                (
+                    (input_key, input_values, values, (seq_id, task_id)),
+                    time,
+                    diff,
+                )
             }
         })
         .as_collection();
 
-    run_output_connector(
+    let assigned_requests = run_output_connector(
         graph,
         table_handle,
         column_paths,
@@ -351,6 +457,8 @@ where
         values_currently_processed,
         skip_errors,
     )?;
+
+    let live_results = keep_current_results(&assigned_requests, &values);
 
     let table = graph
         .tables
@@ -368,7 +476,7 @@ where
         (key, Tuple::Zero, Value::Pending, 0)
     });
 
-    let output_values = values
+    let output_values = live_results
         .concat(&pending)
         .consolidate_for_output(false)
         .flat_map(|batch| {
@@ -376,8 +484,8 @@ where
             for ((key, _input_values, values, seq_id), diff) in batch.data {
                 match keep.entry(key) {
                     Entry::Occupied(mut entry) => {
-                        let (_, _, entry_seq_id) = entry.get();
-                        if seq_id > *entry_seq_id {
+                        let (_, entry_diff, entry_seq_id) = entry.get();
+                        if diff > *entry_diff || (diff == *entry_diff && seq_id > *entry_seq_id) {
                             entry.insert((values, diff, seq_id));
                         }
                     }
