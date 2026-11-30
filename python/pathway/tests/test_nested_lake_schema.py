@@ -17,7 +17,7 @@ from pathway.tests.utils import assert_table_equality_wo_index
 
 
 @pytest.fixture(params=[False, True], ids=["parquet", "arrow-backfill"])
-def lake_reader(request, tmp_path):
+def lake_reader(request, tmp_path, skip_without_license):
     def read(rows, arrow_type, schema):
         location = tmp_path / "lake"
         write_deltalake(

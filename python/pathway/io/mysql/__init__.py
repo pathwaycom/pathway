@@ -195,6 +195,7 @@ for the MySQL database. It must include the database name, e.g.
     ``{"price": 12.5, "content": "AQI="}``. Bytes inside the JSON value use base64,
     even when the database also supports native binary columns.
 
+    >>> getfixture("skip_without_license")  # NODOCS
     >>> import pathway as pw
     >>> class Payload(pw.Schema):
     ...     price: float
