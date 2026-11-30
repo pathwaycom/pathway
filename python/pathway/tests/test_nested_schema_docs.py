@@ -48,7 +48,7 @@ def test_nested_schema_read_docstring_example(
         "postgres",
         "rabbitmq",
     }:
-        request.getfixturevalue("skip_without_license")
+        request.getfixturevalue("requires_license")
     reader = getattr(pw.io, connector).read
     # Python 3.13+ can strip the common indentation when compiling docstrings.
     doc = inspect.cleandoc(reader.__doc__) if clean_docstring else reader.__doc__
