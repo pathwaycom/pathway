@@ -185,17 +185,7 @@
 
 # If you want to use cache, set `PATHWAY_PERSISTENT_STORAGE environmental variable
 # # !export PATHWAY_PERSISTENT_STORAGE=".cache"
-# _MD_COMMENT_START_
-if 1:  # group to prevent isort messing up
-    import json
-    import os
 
-    from common.shadows import fs
-
-    os.environ["OPENAI_API_KEY"] = json.loads(
-        fs.open("vault://kv.v2:deployments@/legal_rag_demo").read()
-    )["OPENAI_KEY"]
-# _MD_COMMENT_END_
 
 # +
 import getpass
