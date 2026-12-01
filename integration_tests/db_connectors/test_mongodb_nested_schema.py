@@ -92,7 +92,8 @@ def read_collection(schema, collection):
         pytest.param(INT_ARRAY, [], np.array([], dtype=np.int64), id="empty-array"),
         pytest.param(INT_ARRAY, 7, np.array([7]), id="scalar-as-vector"),
         pytest.param(
-            np.ndarray[None, np.dtype[np.int64]],
+            # Pathway supports None for unknown rank; NumPy 2 stubs require a tuple.
+            np.ndarray[None, np.dtype[np.int64]],  # type: ignore[type-var, unused-ignore]
             [[[1, 2]]],
             np.array([[[1, 2]]]),
             id="unknown-rank",

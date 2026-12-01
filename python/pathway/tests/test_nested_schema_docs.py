@@ -37,8 +37,18 @@ from pathway.tests.utils import assert_table_equality_wo_index
 )
 @pytest.mark.parametrize("clean_docstring", [False, True])
 def test_nested_schema_read_docstring_example(
-    connector, clean_docstring, tmp_path, monkeypatch
+    connector, clean_docstring, tmp_path, monkeypatch, request
 ):
+    if connector in {
+        "deltalake",
+        "elasticsearch",
+        "kinesis",
+        "mssql",
+        "mysql",
+        "postgres",
+        "rabbitmq",
+    }:
+        request.getfixturevalue("requires_license")
     reader = getattr(pw.io, connector).read
     # Python 3.13+ can strip the common indentation when compiling docstrings.
     doc = inspect.cleandoc(reader.__doc__) if clean_docstring else reader.__doc__
