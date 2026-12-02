@@ -2125,40 +2125,56 @@ def test_mssql_cdc_expired_lsn(tmp_path, mssql):
     post_run1_max = _mssql_current_max_lsn(mssql)
     assert post_run1_max is not None, "expected CDC activity after Run 1"
 
-    # Generate additional CDC traffic so the cleanup target advances beyond
-    # post_run1_max.  Then wait for this instance's agent to pick them up so
-    # sp_cdc_cleanup_change_table has something to cleanup strictly past
-    # post_run1_max.
+    # Cleanup rounds its requested LSN down to the earliest LSN with the same
+    # commit timestamp. Make sure our next transactions have a later SQL
+    # Server timestamp before inserting them; a larger LSN alone is not enough.
+    def _server_clock_advanced() -> bool:
+        mssql.execute_sql(
+            "SELECT CASE WHEN GETDATE() > "
+            "(SELECT tran_end_time FROM cdc.lsn_time_mapping WHERE start_lsn = %s) "
+            "THEN 1 ELSE 0 END",
+            (post_run1_max,),
+        )
+        return bool(mssql.cursor.fetchone()[0])
+
+    wait_result_with_checker(
+        _server_clock_advanced, timeout_sec=10, step=0.01, target=None
+    )
+
+    # Generate and capture later transactions to provide a cleanup watermark
+    # whose entire commit-time group is strictly beyond the persisted LSN.
     mssql.insert_row(table_name, {"id": 3, "name": "Charlie"})
     mssql.insert_row(table_name, {"id": 4, "name": "Dana"})
     mssql.wait_for_capture_count(table_name, 4)
 
     capture_instance = f"dbo_{table_name}"
-    # Once all four CT rows are present, ``fn_cdc_get_max_lsn()`` is at least
-    # the LSN of id=4's commit, which is strictly greater than
-    # ``post_run1_max``.  Re-poll briefly to absorb the small window between
-    # the CT INSERT and the lsn_time_mapping update on the same transaction.
-    wait_result_with_checker(
-        lambda: (_mssql_current_max_lsn(mssql) or b"") > post_run1_max,
-        timeout_sec=10,
-        step=0.1,
-        target=None,
+    # Choose the earliest whole commit-time group after the upper bound. Even
+    # if other test workers share a timestamp, SQL Server cannot round this
+    # watermark back to or before post_run1_max.
+    mssql.execute_sql(
+        "SELECT TOP (1) MIN(start_lsn) FROM cdc.lsn_time_mapping "
+        "GROUP BY tran_end_time HAVING MIN(start_lsn) > %s ORDER BY MIN(start_lsn)",
+        (post_run1_max,),
     )
-    max_lsn = _mssql_current_max_lsn(mssql)
-    assert max_lsn is not None and max_lsn > post_run1_max
+    target_row = mssql.cursor.fetchone()
+    assert target_row is not None, "no captured commit-time group after Run 1"
+    max_lsn = bytes(target_row[0])
 
     # Drive the capture instance's start_lsn forward.  ``sp_cdc_cleanup_change_table``
     # competes with the capture agent for system-table locks under concurrent
     # test load and is occasionally elected as the deadlock victim — execute_sql
-    # retries on 1205.  drain_status_rows discards the proc's "(N rows
-    # affected)" output that pymssql would otherwise leave pending and trip up
-    # the next statement.
+    # retries on 1205. NOCOUNT suppresses row-count messages, leaving the
+    # procedure's status available to fetch. SQL Server can report a cleanup
+    # deadlock as an informational message rather than an exception.
     mssql.execute_sql(
-        "EXEC sys.sp_cdc_cleanup_change_table "
-        "@capture_instance=%s, @low_water_mark=%s",
+        "SET NOCOUNT ON; DECLARE @rc INT, @failed BIT = 0; "
+        "EXEC @rc = sys.sp_cdc_cleanup_change_table "
+        "@capture_instance=%s, @low_water_mark=%s, @fCleanupFailed=@failed OUTPUT; "
+        "SELECT @rc, @failed",
         (capture_instance, max_lsn),
-        drain_status_rows=True,
     )
+    cleanup_status = mssql.cursor.fetchone()
+    assert cleanup_status == (0, False), f"CDC cleanup failed: {cleanup_status!r}"
 
     # Verify: the new min_lsn is strictly greater than post_run1_max — hence
     # strictly greater than anything Run 1 could have persisted.
@@ -2167,7 +2183,29 @@ def test_mssql_cdc_expired_lsn(tmp_path, mssql):
         row = mssql.cursor.fetchone()
         return row is not None and row[0] is not None and bytes(row[0]) > post_run1_max
 
-    wait_result_with_checker(_min_lsn_advanced, timeout_sec=30, step=0.25, target=None)
+    try:
+        wait_result_with_checker(
+            _min_lsn_advanced, timeout_sec=30, step=0.25, target=None
+        )
+    except AssertionError as exc:
+        # Cleanup may adjust the requested watermark to the earliest LSN with
+        # the same commit time. Record both values to distinguish that case
+        # from a cleanup failure or a stalled CDC capture process.
+        mssql.execute_sql(
+            "SELECT sys.fn_cdc_get_min_lsn(%s), "
+            "(SELECT MIN(start_lsn) FROM cdc.lsn_time_mapping "
+            " WHERE tran_end_time = (SELECT tran_end_time "
+            " FROM cdc.lsn_time_mapping WHERE start_lsn = %s))",
+            (capture_instance, max_lsn),
+        )
+        observed_min, adjusted_min = mssql.cursor.fetchone()
+        raise AssertionError(
+            "CDC cleanup did not advance the minimum LSN: "
+            f"post_run1_max={post_run1_max.hex()}, "
+            f"requested={max_lsn.hex()}, "
+            f"observed={bytes(observed_min).hex() if observed_min else None}, "
+            f"adjusted={bytes(adjusted_min).hex() if adjusted_min else None}"
+        ) from exc
 
     # Run 2: must fail fast with the specific retention error, not hang or
     # silently produce an empty delta.  We bypass wait_result_with_checker here
