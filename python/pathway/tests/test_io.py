@@ -24,6 +24,7 @@ import pandas as pd
 import pytest
 import yaml
 from fs import open_fs
+from fs.zipfs import ZipFS
 
 import pathway as pw
 from pathway.engine import DebeziumDBType
@@ -2952,13 +2953,22 @@ def test_rest_connector_default_schema_skips_any_cast(caplog):
     assert typed_payload == {"n": 42}
 
 
-def test_pyfilesystem_simple(tmp_path: pathlib.Path):
-    zip_path = (
-        pathlib.Path("/".join(__file__.split("/")[:-1])) / "data" / "pyfs-testdata.zip"
-    )
+@pytest.fixture
+def pyfilesystem_zip_path(tmp_path: pathlib.Path) -> pathlib.Path:
+    # Jenkins workspaces can contain @; this must remain a literal path, not URL auth.
+    zip_path = tmp_path / "workspace@2" / "pyfs-testdata.zip"
+    zip_path.parent.mkdir()
+    fixture = pathlib.Path(__file__).parent / "data" / "pyfs-testdata.zip"
+    zip_path.write_bytes(fixture.read_bytes())
+    return zip_path
+
+
+def test_pyfilesystem_simple(
+    tmp_path: pathlib.Path, pyfilesystem_zip_path: pathlib.Path
+):
     output_path = tmp_path / "output.txt"
 
-    with open_fs("zip://" + str(zip_path)) as source:
+    with ZipFS(os.fspath(pyfilesystem_zip_path)) as source:
         table = pw.io.pyfilesystem.read(
             source,
             mode="static",
@@ -2985,13 +2995,12 @@ def test_pyfilesystem_simple(tmp_path: pathlib.Path):
     assert paths == set(["projects/a.txt", "projects/b.txt"])
 
 
-def test_pyfilesystem_only_metadata(tmp_path: pathlib.Path):
-    zip_path = (
-        pathlib.Path("/".join(__file__.split("/")[:-1])) / "data" / "pyfs-testdata.zip"
-    )
+def test_pyfilesystem_only_metadata(
+    tmp_path: pathlib.Path, pyfilesystem_zip_path: pathlib.Path
+):
     output_path = tmp_path / "output.txt"
 
-    with open_fs("zip://" + str(zip_path)) as source:
+    with ZipFS(os.fspath(pyfilesystem_zip_path)) as source:
         table = pw.io.pyfilesystem.read(
             source,
             mode="static",
