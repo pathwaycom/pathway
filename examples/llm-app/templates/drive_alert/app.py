@@ -136,7 +136,7 @@ def run(
     port: int = int(os.environ.get("PATHWAY_REST_CONNECTOR_PORT", "8080")),
     embedder_locator: str = "text-embedding-ada-002",
     embedding_dimension: int = 1536,
-    model_locator: str = "gpt-3.5-turbo",
+    model_locator: str = "gpt-5.6-terra",
     max_tokens: int = 400,
     temperature: float = 0.0,
     slack_alert_channel_id=os.environ.get("SLACK_ALERT_CHANNEL_ID", ""),

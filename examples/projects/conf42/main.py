@@ -38,7 +38,7 @@ documents = pw.io.fs.read("./documents/", format="binary", with_metadata=True)
 
 # Define the model
 embedder = embedders.OpenAIEmbedder(model="text-embedding-ada-002")
-chat = llms.OpenAIChat(model="gpt-3.5-turbo", temperature=0.05)
+chat = llms.OpenAIChat(model="gpt-5.6-terra", temperature=0.05)
 text_splitter = TokenCountSplitter(max_tokens=400)
 
 # Initialize the vector store

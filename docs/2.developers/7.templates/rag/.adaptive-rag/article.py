@@ -210,7 +210,7 @@ else:
 # Parameters for OpenAI models
 embedder_locator: str = "text-embedding-ada-002"
 embedding_dimension: int = 1536
-chat_locator: str = "gpt-3.5-turbo-16k-0613"
+chat_locator: str = "gpt-5.6-terra"
 max_tokens: int = 120
 temperature: float = 0.0
 
