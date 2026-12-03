@@ -171,6 +171,30 @@ def test_name_pattern_single_filter(
         )
 
 
+@pytest.mark.parametrize("download_threads", [1, 4])
+def test_multiple_files_with_configured_download_threads(
+    download_threads, tmp_path, credentials_dir
+):
+    files_table = pw.io.gdrive.read(
+        FOLDER_WITH_TYPES,
+        mode="static",
+        service_user_credentials_file=credentials_dir / "credentials.json",
+        with_metadata=True,
+        download_threads=download_threads,
+        max_backlog_size=1,
+    )
+    output = tmp_path / "output.jsonl"
+    pw.io.jsonlines.write(files_table, output)
+    pw.run()
+
+    rows = [json.loads(line) for line in output.read_text().splitlines()]
+    assert len(rows) == 4
+    assert len({row["_metadata"]["id"] for row in rows}) == 4
+    for row in rows:
+        assert row["_metadata"]["status"] == pw.io.gdrive.STATUS_DOWNLOADED
+        base64.b64decode(row["data"], validate=True)
+
+
 @pytest.mark.parametrize("request_kind", ["metadata", "listing", "download"])
 def test_static_read_recovers_after_connection_timeout(
     request_kind, monkeypatch, credentials_dir, tmp_path

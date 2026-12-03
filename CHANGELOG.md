@@ -5,6 +5,9 @@ All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
+### Added
+- Google Drive reads support parallel file downloads, configurable with `download_threads`.
+
 ### Fixed
 - `pw.xpacks.llm.llms.OpenAIChat` now defaults to `gpt-5.6-terra` because OpenAI has retired `gpt-3.5-turbo`. The new default has different capabilities and pricing. Examples and templates that explicitly selected the retired model have also been updated.
 - Google Drive reads now retry temporary network and API failures when fetching metadata, listing files, and downloading content.

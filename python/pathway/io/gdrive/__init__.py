@@ -6,11 +6,19 @@ import fnmatch
 import io
 import json
 import logging
+import threading
 import time
 import uuid
 import warnings
 from collections import defaultdict
 from collections.abc import Callable
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    Future,
+    ThreadPoolExecutor,
+    as_completed,
+    wait,
+)
 from dataclasses import dataclass
 from enum import Enum
 from os import PathLike, fspath
@@ -136,6 +144,9 @@ class _GDriveClient:
         if list_objects_strategy is None:
             list_objects_strategy = self._deduce_list_objects_strategy()
         self.list_objects_strategy = list_objects_strategy
+
+    def close(self) -> None:
+        self.drive.close()
 
     def _deduce_list_objects_strategy(self) -> _ListObjectsStrategy:
         root_object = self._get(self.root)
@@ -436,6 +447,7 @@ class _GDriveSubject(ConnectorSubject):
     _append_metadata: bool
     _object_size_limit: int | None
     _file_name_pattern: list | str | None
+    _download_threads: int
 
     def __init__(
         self,
@@ -449,6 +461,7 @@ class _GDriveSubject(ConnectorSubject):
         object_size_limit: int | None,
         file_name_pattern: list | str | None,
         list_objects_strategy: _ListObjectsStrategy | None,
+        download_threads: int,
     ) -> None:
         super().__init__(datasource_name="gdrive")
         self._credentials_factory = credentials_factory
@@ -460,6 +473,7 @@ class _GDriveSubject(ConnectorSubject):
         self._object_size_limit = object_size_limit
         self._file_name_pattern = file_name_pattern
         self._list_objects_strategy = list_objects_strategy
+        self._download_threads = download_threads
         assert mode in ["streaming", "static"]
 
     @property
@@ -477,38 +491,73 @@ class _GDriveSubject(ConnectorSubject):
     def run(self) -> None:
         from googleapiclient.errors import HttpError
 
-        client = _GDriveClient(
+        self._client = _GDriveClient(
             self._root,
             self._credentials_factory(),
             self._object_size_limit,
             self._file_name_pattern,
             self._list_objects_strategy,
         )
+        self._thread_local = threading.local()
+        self._worker_clients: list[_GDriveClient] = []
         prev = _GDriveTree({})
+        try:
+            with ThreadPoolExecutor(self._download_threads) as executor:
+                while True:
+                    try:
+                        tree = self._client.tree()
+                    except HttpError as e:
+                        logging.error(
+                            f"Failed to query GDrive: {e}. Retrying in {self._refresh_interval} seconds...",
+                        )
+                    else:
+                        for file in tree.removed_files(prev):
+                            self.remove(file)
+                        changed = tree.new_and_changed_files(prev)
+                        if self._only_metadata:
+                            for file in changed:
+                                # Trigger a change inside UpsertSession.
+                                self.upsert(file, uuid.uuid4().bytes)
+                        else:
+                            self._download_and_upsert_all(executor, changed)
+                        if self._mode == "static":
+                            break
+                        prev = tree
+                    time.sleep(self._refresh_interval)
+        finally:
+            for client in [self._client, *self._worker_clients]:
+                client.close()
 
-        while True:
-            try:
-                tree = client.tree()
-            except HttpError as e:
-                logging.error(
-                    f"Failed to query GDrive: {e}. Retrying in {self._refresh_interval} seconds...",
-                )
-            else:
-                for file in tree.removed_files(prev):
-                    self.remove(file)
-                for file in tree.new_and_changed_files(prev):
-                    payload = (
-                        uuid.uuid4().bytes  # Trigger a change inside UpsertSession
-                        if self._only_metadata
-                        else client.download(file)
-                    )
-                    if payload is not None:
-                        self.upsert(file, payload)
+    def _download_and_upsert_all(
+        self, executor: ThreadPoolExecutor, files: list[GDriveFile]
+    ) -> None:
+        # Keep at most `download_threads` files submitted at a time, so that huge
+        # scans don't create a future per file. Worker errors are re-raised.
+        pending: set[Future] = set()
+        for file in files:
+            if len(pending) >= self._download_threads:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    future.result()
+            pending.add(executor.submit(self._download_and_upsert, file))
+        for future in as_completed(pending):
+            future.result()
 
-                if self._mode == "static":
-                    break
-                prev = tree
-            time.sleep(self._refresh_interval)
+    def _download_and_upsert(self, file: GDriveFile) -> None:
+        # The Google HTTP client cannot be shared between threads.
+        worker_client = getattr(self._thread_local, "client", None)
+        if worker_client is None:
+            worker_client = self._thread_local.client = _GDriveClient(
+                self._root,
+                self._credentials_factory(),
+                self._object_size_limit,
+                self._file_name_pattern,
+                self._client.list_objects_strategy,
+            )
+            self._worker_clients.append(worker_client)
+        payload = worker_client.download(file)
+        if payload is not None:
+            self.upsert(file, payload)
 
     def upsert(self, file: GDriveFile, payload: bytes):
         metadata = json.dumps(file).encode(encoding="utf-8")
@@ -529,6 +578,7 @@ def read(
     service_user_credentials_file: str | PathLike,
     with_metadata: bool = False,
     file_name_pattern: list | str | None = None,
+    download_threads: int = 4,
     name: str | None = None,
     max_backlog_size: int | None = None,
     _list_objects_strategy: _ListObjectsStrategy | None = None,
@@ -571,6 +621,8 @@ def read(
         file_name_pattern: glob pattern (or list of patterns) to be used to filter files based on their names.
             Defaults to ``None`` which doesn't filter anything. Doesn't apply to folder names.
             For example, ``*.pdf`` will only return files that has ``.pdf`` extension.
+        download_threads: Maximum number of files to download in parallel. Must be positive.
+            Defaults to 4. Set to 1 to download files sequentially.
         name: A unique name for the connector. If provided, this name will be used in
             logs and monitoring dashboards. Additionally, if persistence is enabled, it
             will be used as the name for the snapshot that stores the connector's progress.
@@ -594,6 +646,8 @@ def read(
 
     if mode not in ["streaming", "static"]:
         raise ValueError(f"Unrecognized connector mode: {mode}")
+    if download_threads <= 0:
+        raise ValueError("'download_threads' must be positive")
 
     def credentials_factory() -> ServiceCredentials:
         from google.oauth2.service_account import Credentials as ServiceCredentials
@@ -613,6 +667,7 @@ def read(
         object_size_limit=object_size_limit,
         file_name_pattern=file_name_pattern,
         list_objects_strategy=_list_objects_strategy,
+        download_threads=download_threads,
     )
 
     table = pw.io.python.read(
