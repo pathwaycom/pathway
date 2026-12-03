@@ -7,8 +7,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 - Google Drive reads support parallel file downloads, configurable with `download_threads`.
+- `pw.Table.from_pandas`, `pw.Table.from_rows`, `pw.Table.from_markdown` and `pw.Table.from_parquet` create static tables. They behave the same as the corresponding `pw.debug.table_from_*` functions, which remain available.
 
 ### Fixed
+- `pw.debug.table_from_parquet` now respects the `id_from` and `unsafe_trusted_ids` arguments instead of silently ignoring them.
 - `pw.xpacks.llm.llms.OpenAIChat` now defaults to `gpt-5.6-terra` because OpenAI has retired `gpt-3.5-turbo`. The new default has different capabilities and pricing. Examples and templates that explicitly selected the retired model have also been updated.
 - Google Drive reads now retry temporary network and API failures when fetching metadata, listing files, and downloading content.
 - HTTP input and output connectors now report final HTTP 4xx/5xx responses as errors instead of reading their bodies as data or silently accepting failed writes. Retry backoff resets for each request, no delay follows the last attempt, and connections are reused between requests.

@@ -40,6 +40,10 @@ from pathway.internals.universe import Universe
 from pathway.internals.universe_solver import UniverseSolver
 
 if TYPE_CHECKING:
+    from os import PathLike
+
+    import pandas as pd
+
     from pathway.internals.datasink import DataSink
     from pathway.internals.interactive import LiveTable
     from pathway.stdlib.temporal.utils import IntervalType
@@ -381,6 +385,216 @@ id_type=<class 'pathway.engine.Pointer'>>
         ret = table_io.empty_from_schema(schema_from_types(None, **kwargs))
         ret._universe.register_as_empty(no_warn=True)
         return ret
+
+    # The ``from_*`` constructors below delegate to the ``pw.debug.table_from_*``
+    # functions, so both entry points produce identical tables (including the
+    # static-table universe cache). ``pathway.debug`` imports this module, hence
+    # the imports are deferred to call time. ``_stacklevel=3`` accounts for the
+    # extra frames of the method itself and of ``trace_user_frame``, so that
+    # warnings point at the user's call site.
+
+    @trace_user_frame
+    @staticmethod
+    def from_pandas(
+        df: pd.DataFrame,
+        *,
+        id_from: list[str] | None = None,
+        schema: type[Schema] | None = None,
+        unsafe_trusted_ids: bool = False,
+    ) -> Table:
+        """Creates a static table from a pandas DataFrame.
+
+        If the DataFrame contains a special column ``__time__``, rows are split into
+        batches with timestamps from that column. A special column ``__diff__`` sets
+        the event type: ``1`` inserts the row and ``-1`` removes it.
+
+        Args:
+            df: The DataFrame with the table contents.
+            id_from: Columns used to compute row ids. If neither ``id_from`` nor
+                ``schema`` with primary key columns is given, ids are derived from
+                the DataFrame index. Mutually exclusive with ``schema``.
+            schema: Schema of the table. Its columns must match the DataFrame
+                columns (except the special ones). If not given, it is inferred
+                from the DataFrame.
+            unsafe_trusted_ids: If ``True``, the ids are not checked for uniqueness.
+
+        Returns:
+            Table: Created table.
+
+        Same as :py:func:`pathway.debug.table_from_pandas`.
+
+        Example:
+
+        >>> import pandas as pd
+        >>> import pathway as pw
+        >>> df = pd.DataFrame({"pet": ["Dog", "Cat"], "age": [10, 8]})
+        >>> t = pw.Table.from_pandas(df)
+        >>> pw.debug.compute_and_print(t, include_id=False)
+        pet | age
+        Cat | 8
+        Dog | 10
+        """
+        from pathway import debug
+
+        return debug.table_from_pandas(
+            df,
+            id_from=id_from,
+            unsafe_trusted_ids=unsafe_trusted_ids,
+            schema=schema,
+            _stacklevel=3,
+        )
+
+    @trace_user_frame
+    @staticmethod
+    def from_rows(
+        schema: type[Schema],
+        rows: list[tuple],
+        *,
+        is_stream: bool = False,
+        unsafe_trusted_ids: bool = False,
+    ) -> Table:
+        """Creates a static table from a list of tuples.
+
+        Each tuple describes one row and must match the provided schema.
+
+        If ``is_stream`` is set to ``True``, each tuple must contain two additional
+        trailing values: the time of arrival of the row and whether the row is
+        inserted (``1``) or deleted (``-1``).
+
+        Args:
+            schema: Schema of the table.
+            rows: The rows of the table.
+            is_stream: Whether rows carry time and diff values.
+            unsafe_trusted_ids: If ``True``, the ids are not checked for uniqueness.
+
+        Returns:
+            Table: Created table.
+
+        Same as :py:func:`pathway.debug.table_from_rows`.
+
+        Example:
+
+        >>> import pathway as pw
+        >>> class InputSchema(pw.Schema):
+        ...     pet: str
+        ...     age: int
+        >>> t = pw.Table.from_rows(InputSchema, [("Dog", 10), ("Cat", 8)])
+        >>> pw.debug.compute_and_print(t, include_id=False)
+        pet | age
+        Cat | 8
+        Dog | 10
+        """
+        from pathway import debug
+
+        return debug.table_from_rows(
+            schema,
+            rows,
+            unsafe_trusted_ids=unsafe_trusted_ids,
+            is_stream=is_stream,
+            _stacklevel=3,
+        )
+
+    @trace_user_frame
+    @staticmethod
+    def from_markdown(
+        table_def: str,
+        *,
+        id_from: list[str] | None = None,
+        schema: type[Schema] | None = None,
+        unsafe_trusted_ids: bool = False,
+        split_on_whitespace: bool = True,
+    ) -> Table:
+        """Creates a static table from its definition in markdown.
+
+        If the definition contains a special column ``__time__``, rows are split into
+        batches with timestamps from that column. A special column ``__diff__`` sets
+        the event type: ``1`` inserts the row and ``-1`` removes it. A column named
+        ``id`` or with an empty header is used to compute row ids.
+
+        Args:
+            table_def: The table in markdown format.
+            id_from: Columns used to compute row ids. Mutually exclusive with
+                ``schema``.
+            schema: Schema of the table. If not given, it is inferred from the data.
+            unsafe_trusted_ids: If ``True``, the ids are not checked for uniqueness.
+            split_on_whitespace: By default, columns are separated by whitespace as
+                well as by ``|``. Set to ``False`` to keep whitespace inside values,
+                in which case columns are separated by ``|`` only.
+
+        Returns:
+            Table: Created table.
+
+        Same as :py:func:`pathway.debug.table_from_markdown`.
+
+        Example:
+
+        >>> import pathway as pw
+        >>> t = pw.Table.from_markdown('''
+        ... pet | age
+        ... Dog | 10
+        ... Cat | 8
+        ... ''')
+        >>> pw.debug.compute_and_print(t, include_id=False)
+        pet | age
+        Cat | 8
+        Dog | 10
+        """
+        from pathway import debug
+
+        return debug.table_from_markdown(
+            table_def,
+            id_from=id_from,
+            unsafe_trusted_ids=unsafe_trusted_ids,
+            schema=schema,
+            split_on_whitespace=split_on_whitespace,
+            _stacklevel=3,
+        )
+
+    @trace_user_frame
+    @staticmethod
+    def from_parquet(
+        path: str | PathLike,
+        *,
+        id_from: list[str] | None = None,
+        unsafe_trusted_ids: bool = False,
+    ) -> Table:
+        """Creates a static table from a Parquet file.
+
+        The file is read into a pandas DataFrame, which is then converted the same
+        way as in :py:meth:`Table.from_pandas`.
+
+        Args:
+            path: Path to the Parquet file.
+            id_from: Columns used to compute row ids. If not given, ids are derived
+                from the row positions in the file.
+            unsafe_trusted_ids: If ``True``, the ids are not checked for uniqueness.
+
+        Returns:
+            Table: Created table.
+
+        Same as :py:func:`pathway.debug.table_from_parquet`.
+
+        Example:
+
+        >>> import os, tempfile
+        >>> import pandas as pd
+        >>> import pathway as pw
+        >>> path = os.path.join(tempfile.mkdtemp(), "pets.parquet")
+        >>> pd.DataFrame({"pet": ["Dog", "Cat"], "age": [10, 8]}).to_parquet(path)
+        >>> t = pw.Table.from_parquet(path)
+        >>> pw.debug.compute_and_print(t, include_id=False)
+        pet | age
+        Cat | 8
+        Dog | 10
+        """
+        from pathway import debug
+
+        return debug.table_from_parquet(
+            path,
+            id_from=id_from,
+            unsafe_trusted_ids=unsafe_trusted_ids,
+            _stacklevel=3,
+        )
 
     @trace_user_frame
     @desugar
