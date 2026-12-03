@@ -57,7 +57,11 @@ class PStoragePath:
         if self._pstorage_type == "s3":
             self._clean_s3_prefix(self._pstorage_path)
         elif self._pstorage_type == "fs":
-            shutil.rmtree(self._pstorage_path)
+            try:
+                shutil.rmtree(self._pstorage_path)
+            except FileNotFoundError:
+                # The interrupted process may never have created storage.
+                pass
         elif self._pstorage_type == "azure":
             self._clean_azure_prefix(self._pstorage_path)
         else:
@@ -960,6 +964,8 @@ class InputGenerator:
         self.max_files = max_files
         self.waiting_time = waiting_time
         self.should_stop = False
+        # Keep a correctness check from reading an input file during a write.
+        self.input_lock = threading.Lock()
         self.dictionary = generate_dictionary(dictionary_size)
         self.commit_frequency = commit_frequency
 
@@ -967,12 +973,13 @@ class InputGenerator:
         def run() -> None:
             for _ in range(self.max_files):
                 print(f"generating input of size {self.input_size}")
-                generate_next_input(
-                    self.inputs_path,
-                    input_size=self.input_size,
-                    dictionary=self.dictionary,
-                    commit_frequency=self.commit_frequency,
-                )
+                with self.input_lock:
+                    generate_next_input(
+                        self.inputs_path,
+                        input_size=self.input_size,
+                        dictionary=self.dictionary,
+                        commit_frequency=self.commit_frequency,
+                    )
                 time.sleep(self.waiting_time)
                 if self.should_stop:
                     break
@@ -1012,26 +1019,28 @@ def do_test_failure_recovery(
             commit_frequency=1_000_000,  # don't do manual commits
         )
         input_generator.start()
-        for n_run in range(n_backfilling_runs):
-            print(f"Run {n_run}: running pathway program")
-            run_pw_program_suddenly_terminate(
-                n_threads=n_threads,
-                n_processes=n_processes,
-                input_path=inputs_path,
-                output_path=output_path,
-                pstorage_path=pstorage_path,
-                min_work_time=min_work_time,
-                max_work_time=max_work_time,
-                pstorage_type=pstorage_type,
-                persistence_mode=persistence_mode,
-                first_port=first_port,
-            )
+        try:
+            for n_run in range(n_backfilling_runs):
+                print(f"Run {n_run}: running pathway program")
+                run_pw_program_suddenly_terminate(
+                    n_threads=n_threads,
+                    n_processes=n_processes,
+                    input_path=inputs_path,
+                    output_path=output_path,
+                    pstorage_path=pstorage_path,
+                    min_work_time=min_work_time,
+                    max_work_time=max_work_time,
+                    pstorage_type=pstorage_type,
+                    persistence_mode=persistence_mode,
+                    first_port=first_port,
+                )
 
-            check_output_correctness(
-                None, inputs_path, output_path, interrupted_run=True
-            )
-
-        input_generator.stop()
+                with input_generator.input_lock:
+                    check_output_correctness(
+                        None, inputs_path, output_path, interrupted_run=True
+                    )
+        finally:
+            input_generator.stop()
         elapsed = get_pw_program_run_time(
             n_threads=n_threads,
             n_processes=n_processes,
