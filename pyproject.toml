@@ -38,7 +38,8 @@ dependencies = [
     "jmespath >= 1.0.1",
     "aiohttp_cors >= 0.7.0",
     "opentelemetry-api >= 1.22.0",
-    "opentelemetry-sdk >= 1.22.0",
+    # SDK 1.46 removes the LoggingHandler used by graph_runner.telemetry.
+    "opentelemetry-sdk >= 1.22.0, < 1.46.0",
     "opentelemetry-exporter-otlp-proto-grpc >= 1.22.0",
     "async-lru >= 2.0.4",
     "networkx >= 3.2.1",
