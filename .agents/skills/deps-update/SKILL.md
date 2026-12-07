@@ -260,8 +260,8 @@ After a failure, fix or revert, push, and re-run:
   the full run at once. The long suite sets the wall-clock time anyway, so
   splitting gains nothing.
 
-Report the full run that accepted the change (build number and result) and
-every earlier run with its failures.
+Report the full run that accepted the change (a link to the build and its
+result) and every earlier run with its failures.
 
 ## Phase 5 — Report
 
