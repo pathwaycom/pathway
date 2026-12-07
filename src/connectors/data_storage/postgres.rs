@@ -936,7 +936,7 @@ mod to_sql {
             }
         }
         fn point(point: &WktPoint<f64>, dims: &mut Option<(bool, bool)>) -> Result<(), String> {
-            match &point.0 {
+            match point.coord() {
                 Some(coord) => record(coord, dims),
                 None => Err("empty points inside a collection are not supported".to_string()),
             }
@@ -944,31 +944,33 @@ mod to_sql {
         fn visit(geometry: &ParsedWkt<f64>, dims: &mut Option<(bool, bool)>) -> Result<(), String> {
             match geometry {
                 ParsedWkt::Point(p) => point(p, dims),
-                ParsedWkt::LineString(l) => l.0.iter().try_for_each(|c| record(c, dims)),
-                ParsedWkt::Polygon(p) => {
-                    p.0.iter()
-                        .flat_map(|l| l.0.iter())
-                        .try_for_each(|c| record(c, dims))
+                ParsedWkt::LineString(l) => l.coords().iter().try_for_each(|c| record(c, dims)),
+                ParsedWkt::Polygon(p) => p
+                    .rings()
+                    .iter()
+                    .flat_map(|l| l.coords().iter())
+                    .try_for_each(|c| record(c, dims)),
+                ParsedWkt::MultiPoint(m) => m.points().iter().try_for_each(|p| point(p, dims)),
+                ParsedWkt::MultiLineString(m) => m
+                    .line_strings()
+                    .iter()
+                    .flat_map(|l| l.coords().iter())
+                    .try_for_each(|c| record(c, dims)),
+                ParsedWkt::MultiPolygon(m) => m
+                    .polygons()
+                    .iter()
+                    .flat_map(|p| p.rings().iter())
+                    .flat_map(|l| l.coords().iter())
+                    .try_for_each(|c| record(c, dims)),
+                ParsedWkt::GeometryCollection(g) => {
+                    g.geometries().iter().try_for_each(|m| visit(m, dims))
                 }
-                ParsedWkt::MultiPoint(m) => m.0.iter().try_for_each(|p| point(p, dims)),
-                ParsedWkt::MultiLineString(m) => {
-                    m.0.iter()
-                        .flat_map(|l| l.0.iter())
-                        .try_for_each(|c| record(c, dims))
-                }
-                ParsedWkt::MultiPolygon(m) => {
-                    m.0.iter()
-                        .flat_map(|p| p.0.iter())
-                        .flat_map(|l| l.0.iter())
-                        .try_for_each(|c| record(c, dims))
-                }
-                ParsedWkt::GeometryCollection(g) => g.0.iter().try_for_each(|m| visit(m, dims)),
             }
         }
         let mut dims = None;
         match geometry {
             // A top-level empty point is fine (see `empty_point_ewkb`).
-            ParsedWkt::Point(WktPoint(None)) => {}
+            ParsedWkt::Point(p) if p.coord().is_none() => {}
             _ => visit(geometry, &mut dims)?,
         }
         Ok(dims)
@@ -1078,7 +1080,7 @@ mod to_sql {
             t: false,
             tm: false,
         };
-        if let ParsedWkt::Point(WktPoint(None)) = parsed {
+        if matches!(&parsed, ParsedWkt::Point(p) if p.coord().is_none()) {
             return Ok(empty_point_ewkb(dims, srid));
         }
         Wkt(wkt)

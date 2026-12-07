@@ -212,7 +212,11 @@ impl TelemetryObserver {
         mut shutdown: mpsc::Receiver<()>,
     ) {
         let mut interval = tokio::time::interval(interval);
-        let mut sys: System = System::new();
+        // Without `System` only the process memory usage is unavailable; the
+        // remaining metrics are still collected.
+        let mut sys = System::new()
+            .inspect_err(|e| error!("Failed to initialize process memory monitoring: {e}"))
+            .ok();
         let pid = get_current_pid().expect("Failed to get current PID");
         let mut memory_watchdog = MemoryWatchdog::new();
 
@@ -234,7 +238,7 @@ impl TelemetryObserver {
                 }
                 _ = interval.tick() => {
                     if global_gauges.is_some() || detailed_gauges.is_some() {
-                        match SystemMetrics::new(&mut sys, pid) {
+                        match SystemMetrics::new(sys.as_mut(), pid) {
                             Ok(system_metrics) => {
                                 if let Some(g) = global_gauges.as_ref() {
                                     g.record_system_metrics(&system_metrics);
@@ -543,14 +547,17 @@ struct SystemMetrics {
 }
 
 impl SystemMetrics {
-    fn new(sys: &mut System, pid: Pid) -> Result<SystemMetrics> {
-        Self::refresh_process_specifics(pid, sys);
+    fn new(sys: Option<&mut System>, pid: Pid) -> Result<SystemMetrics> {
+        let memory_usage = sys.and_then(|sys| {
+            Self::refresh_process_specifics(pid, sys);
+            sys.process(pid).map(sysinfo::Process::memory)
+        });
 
         let usage = getrusage(UsageWho::RUSAGE_SELF)
             .map_err(|e| DynError::from(format!("Failed to call getrusage: {e}")))?;
 
         Ok(Self {
-            memory_usage: sys.process(pid).map(sysinfo::Process::memory),
+            memory_usage,
             cpu_user_time: usage.user_time().num_seconds() as i64,
             cpu_system_time: usage.system_time().num_seconds() as i64,
         })

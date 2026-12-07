@@ -182,7 +182,7 @@ pub fn generate_avro_schema_json(value_fields: &[ValueField]) -> Result<JsonValu
 /// The parsed form of the generated schema.
 pub fn generate_avro_schema(value_fields: &[ValueField]) -> Result<AvroSchema, AvroError> {
     let schema_json = generate_avro_schema_json(value_fields)?;
-    AvroSchema::parse(&schema_json).map_err(AvroError::SchemaConstruction)
+    AvroSchema::parse(schema_json).map_err(AvroError::SchemaConstruction)
 }
 
 /// Encodes one engine value into its Avro counterpart, following the
@@ -262,10 +262,11 @@ impl AvroFormatter {
             .map(|(_, field)| field.clone())
             .collect();
         let schema_json = generate_avro_schema_json(&payload_fields)?;
-        let schema = AvroSchema::parse(&schema_json).map_err(AvroError::SchemaConstruction)?;
+        let schema_json_text = schema_json.to_string();
+        let schema = AvroSchema::parse(schema_json).map_err(AvroError::SchemaConstruction)?;
         Ok(AvroFormatter {
             schema: Arc::new(schema),
-            schema_json: schema_json.to_string(),
+            schema_json: schema_json_text,
             value_fields,
         })
     }
@@ -1410,7 +1411,7 @@ mod tests {
             r#"{"type":"bytes","logicalType":"decimal","precision":30000,"scale":20000}"#,
         )
         .unwrap();
-        let value = AvroValue::Decimal(apache_avro::Decimal::from(vec![9u8]));
+        let value = AvroValue::Decimal(apache_avro::Decimal::new([9u8]).unwrap());
         let names: HashMap<apache_avro::schema::Name, AvroSchema> = HashMap::new();
         // Over the rendering cap: the value stays a decimal and is reported
         // as an incompatible per-row error downstream, instead of a panic

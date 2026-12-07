@@ -9,6 +9,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Google Drive reads support parallel file downloads, configurable with `download_threads`.
 - `pw.Table.from_pandas`, `pw.Table.from_rows`, `pw.Table.from_markdown` and `pw.Table.from_parquet` create static tables. They behave the same as the corresponding `pw.debug.table_from_*` functions, which remain available.
 
+### Changed
+- Minimum versions of several dependencies were raised to releases that fix known security vulnerabilities: `aiohttp` 3.14.4, `requests` 2.33.0, `pyarrow` 17.0.0, `gitpython` 3.2.1, `opentelemetry-api`/`-sdk`/`-exporter-otlp-proto-grpc` 1.45.2, `geopy` 2.5.0, `scikit-learn` 1.5.0, and, in the optional extras, `litellm` 1.100.4, `langchain` 0.3.30, `langchain_community` 0.3.27, `protobuf` 5.29.6, `sentence_transformers` 5.6.0, `unstructured` 0.18.18, `pypdf` 6.21.4, `nltk` 3.10.4 and `jinja2` 3.1.6.
+- `opentelemetry-sdk` is now capped below 1.46.0: that release removed `LoggingHandler`, and `import pathway` failed with it installed.
+- `beartype` 0.23.1 is now allowed below Python 3.15 too, and `litellm` is no longer capped below 1.92 (or pinned to 1.83.0 on Python 3.14).
+
 ### Fixed
 - `pw.debug.table_from_parquet` now respects the `id_from` and `unsafe_trusted_ids` arguments instead of silently ignoring them.
 - `pw.xpacks.llm.llms.OpenAIChat` now defaults to `gpt-5.6-terra` because OpenAI has retired `gpt-3.5-turbo`. The new default has different capabilities and pricing. Examples and templates that explicitly selected the retired model have also been updated.

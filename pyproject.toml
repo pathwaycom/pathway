@@ -14,20 +14,20 @@ classifiers = [
     "Programming Language :: Python :: Implementation :: CPython",
 ]
 dependencies = [
-    "aiohttp >= 3.10.11",
+    "aiohttp >= 3.14.4",
     "click >= 8.1",
-    "geopy >= 2.4.0",
+    "geopy >= 2.5.0",
     "h3 >= 4",
-    "numpy >= 1.21",
+    "numpy >= 1.22.0",
     "pandas >= 2.1",
-    "scikit-learn >= 1.0",
+    "scikit-learn >= 1.5.0",
     "shapely >= 2.0.1",
-    "pyarrow >= 10.0.0, < 26.0.0; python_version < '3.15'",
+    "pyarrow >= 17.0.0, < 26.0.0; python_version < '3.15'",
     "pyarrow >= 26.0.0, < 27.0.0; python_version >= '3.15'",
-    "requests >= 2.31.0",
+    "requests >= 2.33.0",
     "python-sat >= 0.1.8.dev",
-    "beartype >= 0.14.0, < 0.23.0; python_version < '3.15'",
-    "beartype >= 0.23.1, < 0.24.0; python_version >= '3.15'",
+    # 0.23.0 regressed on dataclass forward references, fixed in 0.23.1
+    "beartype >= 0.14.0, < 0.24.0, != 0.23.0",
     "rich >= 12.6.0",
     "diskcache >= 5.2.1",
     "exceptiongroup >= 1.1.3; python_version < '3.11'",
@@ -37,16 +37,16 @@ dependencies = [
     "jupyter_bokeh >= 3.0.7",
     "jmespath >= 1.0.1",
     "aiohttp_cors >= 0.7.0",
-    "opentelemetry-api >= 1.22.0",
+    "opentelemetry-api >= 1.45.2",
     # SDK 1.46 removes the LoggingHandler used by graph_runner.telemetry.
-    "opentelemetry-sdk >= 1.22.0, < 1.46.0",
-    "opentelemetry-exporter-otlp-proto-grpc >= 1.22.0",
+    "opentelemetry-sdk >= 1.45.2, < 1.46.0",
+    "opentelemetry-exporter-otlp-proto-grpc >= 1.45.2",
     "async-lru >= 2.0.4",
     "networkx >= 3.2.1",
     "google-cloud-pubsub >= 2.21.1",
     "google-cloud-bigquery >= 3.29.0, < 4.0.0",
     "pydantic ~= 2.9",
-    "gitpython >= 3.1.43",
+    "gitpython >= 3.2.1",
     "deltalake >= 1.6.0, < 2.0.0",
     "sqlalchemy >= 2.0.43",
     "sqlmodel >= 0.0.24",
@@ -68,19 +68,14 @@ sql = [
 ]
 xpack-llm = [
     "openai >= 2.20, < 3.0",
-    # >= 1.92 ships no macOS wheels (Rust bridge, sdist needs cargo with edition2024)
-    "litellm >= 1.84.0, < 1.92; python_version < '3.14'",
-    # on 3.14 the choice is narrow: 1.84-1.92 declare requires-python < 3.14,
-    # >= 1.93 ships no macOS wheels, and 1.83.1-1.83.7 pin python-dotenv==1.0.1,
-    # which conflicts with fastmcp; 1.83.0 installs everywhere
-    "litellm == 1.83.0; python_version >= '3.14'",
+    "litellm >= 1.100.4, < 2",
     "cohere >= 5.1, < 8.0",
     "tiktoken >= 0.5",
     # aiobotocore 3.x declares a ranged botocore window; aioboto3 (stale, pins an
     # exact aiobotocore/botocore) was dropped to keep pip out of the boto lattice
     "aiobotocore >= 3.0.0",
-    "langchain >= 0.2.0, < 0.4.0",
-    "langchain_community >= 0.2.0, < 0.4.0",
+    "langchain >= 0.3.30, < 0.4.0",
+    "langchain_community >= 0.3.27, < 0.4.0",
     "llama-index-core >= 0.13.0, < 0.15.0",
     "llama-index-readers-pathway >= 0.1.3",
     "llama-index-retrievers-pathway >= 0.1.3",
@@ -90,7 +85,7 @@ xpack-llm = [
     "google-genai >= 2.33.0, < 4.0.0",
     "google-api-core >= 2.24.1, < 3.0.0",
     # Keep the other Google/gRPC integrations on the existing protobuf 5 set.
-    "protobuf >= 5.26.1, < 6.0.0",
+    "protobuf >= 5.29.6, < 6.0.0",
     # the google ecosystem is migrating to protobuf 6 one package at a time;
     # each of the caps below marks the last protobuf-5-compatible release. They
     # follow from the protobuf cap above, but stating them explicitly keeps
@@ -111,23 +106,21 @@ xpack-llm = [
     "pydantic < 2.14",
 ]
 xpack-llm-local = [  # requirements that allow local ML inference
-    "sentence_transformers",
+    "sentence_transformers >= 5.6.0",
     "transformers >= 4.50.2, < 5.0",
 ]
 xpack-llm-docs = [
     "docling >= 2.27, < 2.67.0",
     "docling-core >= 2.55, < 2.58.0",
     "python-docx >= 1.1.2",
-    "unstructured[all-docs] ~= 0.18.1",
+    "unstructured[all-docs] ~= 0.18.18",
     "pdf2image",
-    "pypdf",
+    "pypdf >= 6.21.4",
     # unstructured dependency, but unstructured doesn't force this version even though it's needed
     "pdfminer.six == 20260107",
-    # unstructured dependency; nltk 3.10.1 ships an import hook that aborts
-    # imports resolved while the CWD is on sys.path, which breaks `import nltk`
-    # in ordinary `python script.py` and `python -m pytest` runs. Revisit when
-    # a release relaxes the hook.
-    "nltk < 3.10.1",
+    # unstructured dependency; 3.10.1 shipped an import hook that broke
+    # `import nltk` with the CWD on sys.path, removed again in 3.10.2
+    "nltk >= 3.10.4",
     # The whole paddle stack is unavailable on Python 3.14: paddlepaddle has
     # no cp314 wheels, and paddlex pins pyyaml==6.0.2, which only builds from
     # source there. The parser reports a clear error when paddleocr is absent.
@@ -165,13 +158,13 @@ tests-core = [
     "pytest-timeout >= 2.3.0, < 3.0.0",
     "python-louvain",
     "openapi_spec_validator",
-    "kafka-python >= 2.0.2",
+    "kafka-python >= 2.3.2",
     "python-magic",
     "pathway[pyfilesystem,sql,airbyte]",
     # Test databases must be readable by the bundled DuckDB 1.x engine;
     # DuckDB 2.x creates an incompatible storage format by default.
     # No CPython 3.15 wheels yet; the DuckDB tests already use importorskip.
-    "duckdb >= 1.0.0, < 2.0.0; python_version < '3.15'",
+    "duckdb >= 1.1.0, < 2.0.0; python_version < '3.15'",
     "dill >= 0.3.8",
     "cloudpickle >= 3.0.0",
     "aiobotocore >= 3.0.0",
@@ -182,7 +175,7 @@ tests-core = [
 tests = [
     "pathway[tests-core]",
     "pathway[all]",
-    "duckdb >= 1.0.0, < 2.0.0",
+    "duckdb >= 1.1.0, < 2.0.0",
     "fpdf",
     # paddlepaddle has no CPython 3.14 wheels yet; the paddle-based parser
     # degrades gracefully when the import is missing.
@@ -195,7 +188,7 @@ airbyte = [
     "google-cloud-secret-manager",
     "google-cloud-logging",
     "pyyaml",
-    "jinja2",
+    "jinja2 >= 3.1.6",
 ]
 
 [project.urls]

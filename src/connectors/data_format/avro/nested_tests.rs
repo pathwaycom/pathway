@@ -35,7 +35,7 @@ fn field(schema: JsonValue, optional: bool, default: Option<Value>) -> ValueFiel
 }
 
 fn parse(schema: &JsonValue, value: AvroValue, field: ValueField) -> Result<Value, String> {
-    let schema = Arc::new(AvroSchema::parse(schema).unwrap());
+    let schema = Arc::new(AvroSchema::parse(schema.clone()).unwrap());
     let bytes = GenericDatumWriter::builder(&schema)
         .build()
         .unwrap()
@@ -330,7 +330,7 @@ fn nested_avro_parser_missing_columns_nulls_and_native_records() {
 #[test]
 #[ignore = "processes over 1 GiB per mode"]
 fn nested_avro_parser_load() {
-    let schema = Arc::new(AvroSchema::parse(&json!({"type":"record","name":"Row","fields":[
+    let schema = Arc::new(AvroSchema::parse(json!({"type":"record","name":"Row","fields":[
         {"name":"one","type":{"type":"record","name":"Inner","fields":[{"name":"two","type":"bytes"}]}}
     ]})).unwrap());
     let expected = vec![42_u8; 1024];
