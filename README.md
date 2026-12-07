@@ -37,6 +37,7 @@
     <a href="#deployment">Deployment</a> |
     <a href="#resources">Documentation and Support</a> |
     <a href="https://pathway.com/blog/">Blog</a> |
+    <a href="#contribution-guidelines">Contributing</a> |
     <a href="#license">License</a>
 
   
@@ -112,6 +113,14 @@ You can install the current release of Pathway Live Data Framework using `pip`:
 ```
 $ pip install -U pathway
 ```
+
+To get new features and fixes before the next release, you can install the latest nightly build:
+
+```
+$ pip install --pre -U --no-cache-dir --extra-index-url https://packages.pathway.com/966431ef6ba pathway
+```
+
+Nightly builds are produced from the development branch and may be less stable than releases.
 
 ⚠️ Pathway Live Data Framework is available on MacOS and Linux. Users of other systems should run Pathway Live Data Framework on a Virtual Machine.
 
@@ -251,9 +260,43 @@ If you are interested, don't hesitate to [contact us](mailto:contact@pathway.com
 
 Pathway Live Data Framework is made to outperform state-of-the-art technologies designed for streaming and batch data processing tasks, including: Flink, Spark, and Kafka Streaming. It also makes it possible to implement a lot of algorithms/UDF's in streaming mode which are not readily supported by other streaming frameworks (especially: temporal joins, iterative graph algorithms, machine learning routines).
 
-If you are curious, here are [some benchmarks to play with](https://github.com/pathwaycom/pathway-benchmarks).
+All benchmarks below are reproducible: each links to its code, setup and full results.
+
+### Streaming and batch processing
+
+The [WordCount and PageRank benchmarks](https://github.com/pathwaycom/pathway-benchmarks) compare Pathway Live Data Framework with Flink, Spark and Kafka Streams on online streaming, iterative graph processing and mixed batch-and-streaming workloads. Read the [benchmarking article](https://pathway.com/blog/streaming-benchmarks-pathway-fastest-engine-on-the-market) for a full discussion.
 
 <img src="https://github.com/pathwaycom/pathway-benchmarks/raw/main/images/bm-wordcount-lineplot.png" width="1326" alt="WordCount Graph"/>
+
+### Real-time indexing of large document collections
+
+[serviette](https://github.com/pathwaycom/serviette), a RAG server built on Pathway, has an [indexing benchmark](https://github.com/pathwaycom/serviette/tree/main/benchmarks/realtime-data-indexing) that indexes a Wikipedia text corpus of up to 50 GB (about 26 million pages in 17 million files) into Qdrant in streaming mode, with local embeddings and 8 Pathway workers. Indexer memory is sampled throughout each run:
+
+| Corpus | Files | Chunks | Indexing time | Peak indexer memory |
+|---|---:|---:|---:|---:|
+| 100 MB | 12 969 | 53 651 | 44 s | 6.86 GiB |
+| 1 GB | 240 516 | 604 299 | 4.9 min | 6.82 GiB |
+| 10 GB | 3 423 359 | 6 761 214 | 1.0 h | 8.16 GiB |
+| 50 GB | 17 083 603 | 37 472 786 | 6.0 h | 14.65 GiB |
+
+A 500× larger input needs 2.1× the peak memory: documents flow through the pipeline instead of accumulating in it. See the [serviette README](https://github.com/pathwaycom/serviette#benchmarks) for all corpus sizes, memory profiles and measurement notes.
+
+### Connector throughput
+
+The [connector benchmarks](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors) measure the full cycle: Pathway reads a sharded CSV dataset, parses it and writes every row to the target system, which runs at its default or documented configuration. Every run is checked for completeness and integrity of the written data. Peak end-to-end throughput, out of 1, 2, 4 and 8 Pathway workers:
+
+| Output connector | Rows | Peak throughput | Workers |
+|---|---:|---:|---:|
+| [QuestDB](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/questdb-bulk-write) | 20 M | ≈ 2 116 000 rows/s | 8 |
+| [ClickHouse](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/clickhouse-bulk-write) | 20 M | ≈ 1 619 000 rows/s | 8 |
+| [PostgreSQL](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/postgres-bulk-write) | 20 M | ≈ 1 394 000 rows/s | 8 |
+| [RabbitMQ](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/rabbitmq-bulk-write) (streams) | 20 M | ≈ 1 011 000 rows/s | 8 |
+| [Apache Pulsar](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/pulsar-bulk-write) | 20 M | ≈ 622 000 rows/s | 8 |
+| [SQLite](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/sqlite-bulk-write) | 20 M | ≈ 305 000 rows/s | 1 |
+| [SQL Server](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/mssql-bulk-write) | 3 M | ≈ 294 000 rows/s | 8 |
+| [MySQL](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/mysql-bulk-write) | 5 M | ≈ 279 000 rows/s | 8 |
+
+The [Apache Pulsar input connector benchmark](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/pulsar-bulk-read) drains a backlog of 20 M messages at up to ≈ 557 000 rows/s.
 
 ## Documentation and Support<a id="resources"></a>
 
@@ -287,6 +330,17 @@ Pathway Live Data Framework is distributed on a [BSL 1.1 License](https://github
 
 
 ## Contribution guidelines<a id="contribution-guidelines"></a>
+
+### Coding agents and skills<a id="agent-skills"></a>
+
+If you work on this repository with a coding agent (Claude Code, Codex, Cursor and others), it picks up the project instructions from [`AGENTS.md`](AGENTS.md) (`CLAUDE.md` points to the same file).
+We also maintain **skills** for common tasks in [`.agents/skills/`](.agents/skills/) — for example, adding or extending a connector, or investigating a failing or flaky test.
+Each skill is a `SKILL.md` file that describes when it applies and walks the agent through the task the way the maintainers do it.
+
+**Before you start, check whether a skill already covers what you want to do. If it does, use the skill instead of your own approach.**
+In Claude Code, invoke a skill as `/<name>`; in Codex, as `$<name>`. Most agents also load a matching skill on their own.
+
+### Libraries and connectors
 
 If you develop a library or connector which you would like to integrate with this repo, we suggest releasing it first as a separate repo on a MIT/Apache 2.0 license. 
 
