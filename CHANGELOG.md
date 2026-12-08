@@ -6,6 +6,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Added
+- JSON input, JSON fields in CSV, MongoDB BSON input, Avro input, and JSON-valued columns from Python/HTTP, SQL and data-lake readers, and Debezium accept nested `pw.Schema` declarations to validate objects and arrays while keeping the column type JSON. Dot and bracket access to declared fields infer their types and decode bytes, dates, durations, pointers, numeric arrays, and wrapped Python objects without explicit conversions. Dot access is also supported for JSON columns without nested schemas. Delta Lake and Iceberg also decode native structs, lists and string-keyed maps into JSON columns. Pulsar registry deduction infers nested metadata and defaults for records, maps and arrays containing them, including named type references and typed dynamic map access.
 - Google Drive reads support parallel file downloads, configurable with `download_threads`.
 - `pw.Table.from_pandas`, `pw.Table.from_rows`, `pw.Table.from_markdown` and `pw.Table.from_parquet` create static tables. They behave the same as the corresponding `pw.debug.table_from_*` functions, which remain available.
 
@@ -13,26 +14,23 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Minimum versions of several dependencies were raised to releases that fix known security vulnerabilities: `aiohttp` 3.14.4, `requests` 2.33.0, `pyarrow` 17.0.0, `gitpython` 3.2.1, `opentelemetry-api`/`-sdk`/`-exporter-otlp-proto-grpc` 1.45.2, `geopy` 2.5.0, `scikit-learn` 1.5.0, and, in the optional extras, `litellm` 1.100.4, `langchain` 0.3.30, `langchain_community` 0.3.27, `protobuf` 5.29.6, `sentence_transformers` 5.6.0, `unstructured` 0.18.18, `pypdf` 6.21.4, `nltk` 3.10.4 and `jinja2` 3.1.6.
 - `opentelemetry-sdk` is now capped below 1.46.0: that release removed `LoggingHandler`, and `import pathway` failed with it installed.
 - `beartype` 0.23.1 is now allowed below Python 3.15 too, and `litellm` is no longer capped below 1.92 (or pinned to 1.83.0 on Python 3.14).
+- Pulsar registry inference (`schema=None`) now gives nested record/map fields their declared types, so remove redundant `.as_*()` calls when accessing them. Top-level arrays containing records or maps now use `pw.Json` with nested metadata. To keep untyped JSON access without nested validation, pass an explicit schema with `pw.Json` columns. See the [nested-schema migration guide](https://pathway.com/developers/user-guide/connect/schema/#migrating-code-that-uses-pulsar-registry-inference).
 
 ### Fixed
 - `pw.debug.table_from_parquet` now respects the `id_from` and `unsafe_trusted_ids` arguments instead of silently ignoring them.
 - `pw.xpacks.llm.llms.OpenAIChat` now defaults to `gpt-5.6-terra` because OpenAI has retired `gpt-3.5-turbo`. The new default has different capabilities and pricing. Examples and templates that explicitly selected the retired model have also been updated.
 - Google Drive reads now retry temporary network and API failures when fetching metadata, listing files, and downloading content.
 - HTTP input and output connectors now report final HTTP 4xx/5xx responses as errors instead of reading their bodies as data or silently accepting failed writes. Retry backoff resets for each request, no delay follows the last attempt, and connections are reused between requests.
+- Runtime type checking preserves warnings and avoids hangs when multiple engine workers construct validation wrappers concurrently.
 
 ## [0.33.1] - 2026-11-05
 
 ### Added
-- JSON input, JSON fields in CSV, MongoDB BSON input, Avro input, and JSON-valued columns from Python/HTTP, SQL and data-lake readers, and Debezium accept nested `pw.Schema` declarations to validate objects and arrays while keeping the column type JSON. Dot and bracket access to declared fields infer their types and decode bytes, dates, durations, pointers, numeric arrays, and wrapped Python objects without explicit conversions. Dot access is also supported for JSON columns without nested schemas. Delta Lake and Iceberg also decode native structs, lists and string-keyed maps into JSON columns. Pulsar registry deduction infers nested metadata and defaults for records, maps and arrays containing them, including named type references and typed dynamic map access.
 - Added Python 3.15 support for the core package. Optional ML/document extras are not yet supported on Python 3.15.
 - `pw.xpacks.llm.rerankers.LLMReranker` now accepts `call_kwargs`, the kwargs passed to each call of the LLM. The default is still `{"temperature": 0}`; pass `call_kwargs={}` to use the reranker with models that accept only the default `temperature`, such as Claude Opus 4.7 and newer (including Claude Opus 5.5) on Bedrock.
 - `pw.io.kafka.write` accepts `with_pathway_headers` (default `True`): with `False`, the messages are produced without the `pathway_time` and `pathway_diff` headers, which makes the writer cheaper when nothing downstream reads them.
 
-### Changed
-- Pulsar registry inference (`schema=None`) now gives nested record/map fields their declared types, so remove redundant `.as_*()` calls when accessing them. Top-level arrays containing records or maps now use `pw.Json` with nested metadata. To keep untyped JSON access without nested validation, pass an explicit schema with `pw.Json` columns. See the [nested-schema migration guide](https://pathway.com/developers/user-guide/connect/schema/#migrating-code-that-uses-pulsar-registry-inference).
-
 ### Fixed
-- Runtime type checking preserves warnings and avoids hangs when multiple engine workers construct validation wrappers concurrently.
 - Improved Pulsar producer recovery after topic unloads and retry handling for temporary monitoring collector failures.
 - S3 reads and persistence now pass the configured session token when using temporary credentials.
 - PostgreSQL streaming reads fail explicitly after losing their temporary replication slot instead of reconnecting with a new slot that could skip changes.
@@ -148,6 +146,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `pw.io.mssql.read` and `pw.io.mssql.write` now correctly handle identifiers containing `]`.
 - `pw.io.kafka.read` now emits a `DeprecationWarning` (instead of a `SyntaxWarning`) when `topic` is passed as a list, and warns when an explicitly configured `auto.offset.reset` is overridden because `start_from_timestamp_ms` is set. It also logs a warning (previously an easy-to-miss info message) when `start_from_timestamp_ms` lands at or past the end of a partition, since no already-written data will be read from it.
 - `pw.io.mysql.write` now retries only transient MySQL errors — connection drops, deadlocks, lock-wait timeouts, "too many connections", and "server is shutting down" — with exponential backoff, and lets permanent failures (missing tables, syntax errors, constraint violations) propagate on the first attempt. Previously every error was retried up to three times, delaying permanent failures by several seconds before they surfaced.
+- **BREAKING**: `pw.io.mongodb.write` now rejects at construction time tables whose schemas contain a column named ``_id`` (in either output mode) or a column named ``diff`` or ``time`` (in ``stream_of_changes`` mode). Previously such configurations accepted the input and then either silently dropped the user value or failed during ``pw.run()`` with a MongoDB server error. Rename the conflicting column before writing, or — for ``diff``/``time`` — switch to ``output_table_type="snapshot"``.
+- `pw.io.mongodb.write` in ``stream_of_changes`` mode now emits every minibatch event. Row updates correctly produce both the ``diff = -1`` retraction of the old row and the ``diff = 1`` insertion of the new row, as the docstring describes.
+- `pw.io.mongodb.read` now surfaces an actionable error when the change stream is terminated by a DDL event (collection dropped or renamed, database dropped, or the server invalidates the cursor). Previously the connector silently skipped these events, which meant a watched collection that was recreated after a drop would produce empty output on subsequent runs.
 
 ### Fixed
 - `pw.io.mssql.read` in `mode="streaming"` no longer mistakes an unrelated table for a CDC-enabled one. SQL Server leaves a capture instance behind when a CDC-tracked table is dropped without `sp_cdc_disable_table`, and its dangling `source_object_id` can later be reused by a brand-new, non-CDC table; the CDC probe matched on that object id alone, so the reader would report the fresh table as CDC-enabled and then tail a stale change table forever instead of failing fast with a "CDC is not enabled on table" error. The probe now also requires the source table to currently exist and have `is_tracked_by_cdc = 1`.
@@ -179,11 +180,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 - **BREAKING**: `pw.io.iceberg.write` to a Glue catalog no longer accepts `DateTimeUtc` columns. Glue's metastore has no timezone-aware timestamp type, so previous versions silently dropped the timezone on read-back; writes now fail with an explicit error instead of corrupting the zone. To store UTC timestamps in Glue, convert to `DateTimeNaive` with UTC-normalized values, or write through the REST catalog, which preserves the timezone.
-- **BREAKING**: `pw.io.mongodb.write` now rejects at construction time tables whose schemas contain a column named ``_id`` (in either output mode) or a column named ``diff`` or ``time`` (in ``stream_of_changes`` mode). Previously such configurations accepted the input and then either silently dropped the user value or failed during ``pw.run()`` with a MongoDB server error. Rename the conflicting column before writing, or — for ``diff``/``time`` — switch to ``output_table_type="snapshot"``.
-- `pw.io.mongodb.write` in ``stream_of_changes`` mode now emits every minibatch event. Row updates correctly produce both the ``diff = -1`` retraction of the old row and the ``diff = 1`` insertion of the new row, as the docstring describes.
 - `pw.io.sqlite.read` now parses every Pathway column type. In addition to `int`, `float`, `str`, `bytes`, `pw.Json`, and their `Optional` forms, the reader now accepts `bool`, `pw.DateTimeNaive`, `pw.DateTimeUtc`, `pw.Duration`, `pw.Pointer`, `pw.PyObjectWrapper`, homogeneous `tuple` / `list`, and `np.ndarray`. Composite types are stored as `TEXT` using the same JSON encoding that `pw.io.jsonlines.write` emits. Booleans additionally accept PostgreSQL-style textual literals (`true`/`false`, `yes`/`no`, `on`/`off`, `t`/`f`, `y`/`n`; case-insensitive, whitespace-trimmed), and `float` columns tolerate values stored with `INTEGER` storage class.
 - `pw.io.mssql.read` and `pw.io.mssql.write` now retry transient SQL Server errors automatically.
-- `pw.io.mongodb.read` now surfaces an actionable error when the change stream is terminated by a DDL event (collection dropped or renamed, database dropped, or the server invalidates the cursor). Previously the connector silently skipped these events, which meant a watched collection that was recreated after a drop would produce empty output on subsequent runs.
 
 ### Fixed
 - `pw.io.http.rest_connector` no longer raises `TypeError: Cannot instantiate typing.Any` when a request column has the inferred default schema type (`Any`). The cast step now skips columns typed as `Any` instead of attempting to call the type as a constructor.
@@ -241,6 +239,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ### Changed
 - Most Python dependencies are now imported only if the related capabilities are used by a program.
 - **BREAKING**: Output connectors no longer wrap string header values in double quotes when sending them to Kafka or NATS. The string values are forwarded as-is. The `None` value is handled differently: in Kafka, it is serialized as a header without a value, while in NATS it becomes the string `"None"`.
+- The detection logic for the append-only Python connectors has been improved, syntactic analysis has been put in place.
 
 ## [0.28.0] - 2026-01-08
 
@@ -253,7 +252,6 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ### Changed
 - **BREAKING**: The `__str__` and `dumps` methods in `pw.Json` no longer enforce the result to be an ASCII string. This way, the behavior of `pw.debug.compute_and_print` is now consistent with other output connectors.
 - The window functions now internally use deterministic UDFs, where possible.
-- The detection logic for the append-only Python connectors has been improved, syntactic analysis has been put in place.
 
 ## [0.27.1] - 2025-12-08
 
