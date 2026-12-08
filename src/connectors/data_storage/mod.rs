@@ -798,8 +798,19 @@ pub trait Reader {
     fn keep_alive(&mut self) {}
 }
 
+/// Makes a reader stop: its pending and future `read()` calls return promptly.
+pub type ReaderInterrupter = Box<dyn FnOnce() + Send>;
+
 pub trait ReaderBuilder: Send + 'static {
     fn build(self: Box<Self>) -> Result<Box<dyn Reader>, ReadError>;
+
+    /// Readers whose thread calls into Python return an interrupter. When the
+    /// computation is aborted, the engine invokes it and joins the reader
+    /// thread before returning to Python: a thread still using the interpreter
+    /// while it finalizes aborts the whole process.
+    fn interrupter(&self) -> Option<ReaderInterrupter> {
+        None
+    }
 
     fn is_internal(&self) -> bool {
         false

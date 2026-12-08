@@ -5988,6 +5988,7 @@ pub struct PythonSubject {
     pub seek: Py<PyAny>,
     pub on_persisted_run: Py<PyAny>,
     pub end: Py<PyAny>,
+    pub interrupt_read: Py<PyAny>,
     pub is_internal: bool,
     pub deletions_enabled: bool,
 }
@@ -5995,13 +5996,15 @@ pub struct PythonSubject {
 #[pymethods]
 impl PythonSubject {
     #[new]
-    #[pyo3(signature = (start, read, seek, on_persisted_run, end, is_internal, deletions_enabled))]
+    #[pyo3(signature = (start, read, seek, on_persisted_run, end, interrupt_read, is_internal, deletions_enabled))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         start: Py<PyAny>,
         read: Py<PyAny>,
         seek: Py<PyAny>,
         on_persisted_run: Py<PyAny>,
         end: Py<PyAny>,
+        interrupt_read: Py<PyAny>,
         is_internal: bool,
         deletions_enabled: bool,
     ) -> Self {
@@ -6011,6 +6014,7 @@ impl PythonSubject {
             seek,
             on_persisted_run,
             end,
+            interrupt_read,
             is_internal,
             deletions_enabled,
         }

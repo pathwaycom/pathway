@@ -52,3 +52,56 @@ def test_sigterm_graceful_shutdown():
     )
     assert "GRACEFUL 143" in result.stdout, (result.stdout, result.stderr)
     assert result.returncode == 143, (result.returncode, result.stderr)
+
+
+_SIGTERM_DURING_READ_SCRIPT = """
+import os, signal, threading, time
+import pathway as pw
+
+run_returned = threading.Event()
+
+
+class Subject(pw.io.python.ConnectorSubject):
+    terminated = False
+
+    def run(self):
+        self.next(a=1)
+
+    def _read(self):
+        # The engine's reader thread is inside Python when the run is aborted.
+        if not self.terminated:
+            self.terminated = True
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(1)
+        if run_returned.is_set():
+            print("READER OUTLIVED RUN", flush=True)
+        return super()._read()
+
+
+class InSchema(pw.Schema):
+    a: int
+
+
+pw.io.null.write(pw.io.python.read(Subject(), schema=InSchema))
+try:
+    pw.run(monitoring_level=pw.MonitoringLevel.NONE)
+except SystemExit as e:
+    run_returned.set()
+    time.sleep(2)  # a reader that outlived the run reports itself meanwhile
+    print("GRACEFUL", e.code, flush=True)
+    raise
+"""
+
+
+def test_sigterm_stops_python_reader_before_run_returns():
+    # A reader thread still calling into Python once pw.run has returned can
+    # abort the process while the interpreter finalizes.
+    result = subprocess.run(
+        [sys.executable, "-c", _SIGTERM_DURING_READ_SCRIPT],
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert "READER OUTLIVED RUN" not in result.stdout, (result.stdout, result.stderr)
+    assert "GRACEFUL 143" in result.stdout, (result.stdout, result.stderr)
+    assert result.returncode == 143, (result.returncode, result.stderr)

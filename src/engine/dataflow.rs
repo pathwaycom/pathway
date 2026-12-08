@@ -19,7 +19,7 @@ mod windows;
 
 use crate::connectors::adaptors::{InputAdaptor, UpsertSession};
 use crate::connectors::data_format::{Formatter, FormatterContext, Parser};
-use crate::connectors::data_storage::{ReaderBuilder, Writer};
+use crate::connectors::data_storage::{ReaderBuilder, ReaderInterrupter, Writer};
 use crate::connectors::monitoring::{ConnectorMonitor, OutputConnectorStats};
 use crate::connectors::synchronization::{
     ConnectorGroupDescriptor, ConnectorSynchronizer, SharedConnectorSynchronizer,
@@ -88,7 +88,7 @@ use differential_dataflow::{Collection, ExchangeData};
 use hyperloglogplus::{HyperLogLog, HyperLogLogPlus};
 use id_arena::Arena;
 use itertools::{chain, process_results, Itertools};
-use log::{error, info};
+use log::{error, info, warn};
 use ndarray::ArrayD;
 use once_cell::unsync::OnceCell;
 use persist::{
@@ -737,6 +737,7 @@ struct DataflowGraphInner<S: MaybeTotalScope> {
     flushers: Vec<Box<dyn FnMut() -> SystemTime>>,
     pollers: Vec<Poller>,
     connector_threads: Vec<JoinHandle<()>>,
+    interruptible_connector_threads: Vec<(JoinHandle<()>, ReaderInterrupter)>,
     connector_monitors: Vec<Rc<RefCell<ConnectorMonitor>>>,
     error_reporter: ErrorReporter,
     input_probe: ProbeHandle<S::Timestamp>,
@@ -1226,6 +1227,7 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
             flushers: Vec::new(),
             pollers: Vec::new(),
             connector_threads: Vec::new(),
+            interruptible_connector_threads: Vec::new(),
             connector_monitors: Vec::new(),
             error_reporter,
             input_probe: ProbeHandle::new(),
@@ -4240,7 +4242,12 @@ impl<S: MaybeTotalScope<MaybeTotalTimestamp = Timestamp>> DataflowGraphInner<S> 
             )?;
 
             self.pollers.push(state.poller);
-            self.connector_threads.push(state.input_thread_handle);
+            if let Some(interrupter) = state.interrupter {
+                self.interruptible_connector_threads
+                    .push((state.input_thread_handle, interrupter));
+            } else {
+                self.connector_threads.push(state.input_thread_handle);
+            }
             if let Some(persistent_id) = persistent_id {
                 // If there is a persistent id, there's also a persistent storage
                 // It is checked in the beginning of the method
@@ -4659,7 +4666,9 @@ impl<S: MaybeTotalScope<MaybeTotalTimestamp = Timestamp>> DataflowGraphInner<S> 
         } = callbacks;
         let wrapper_2 = wrapper.clone();
 
-        let output_connector_id = self.connector_threads.len() - self.connector_monitors.len();
+        let output_connector_id = self.connector_threads.len()
+            + self.interruptible_connector_threads.len()
+            - self.connector_monitors.len();
         let stats_name = unique_name.unwrap_or(format!("subscribe-{output_connector_id}"));
         let mut stats = OutputConnectorStats::new(stats_name);
 
@@ -7398,6 +7407,38 @@ impl<S: MaybeTotalScope<MaybeTotalTimestamp = Timestamp>> Graph for OuterDataflo
     }
 }
 
+/// The longest an aborted run waits for interrupted readers to stop.
+const INTERRUPTED_READERS_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Stops the reader threads that call into Python and waits for them, so that
+/// none of them still uses the interpreter once the run has returned to Python.
+fn stop_interruptible_connector_threads(threads: Vec<(JoinHandle<()>, ReaderInterrupter)>) {
+    let handles: Vec<_> = threads
+        .into_iter()
+        .map(|(handle, interrupter)| {
+            interrupter();
+            handle
+        })
+        .collect();
+    // A reader may be blocked somewhere an interrupt can't reach (e.g. waiting
+    // for its connector group): don't let it hang the shutdown.
+    let deadline = Instant::now() + INTERRUPTED_READERS_STOP_TIMEOUT;
+    while handles.iter().any(|handle| !handle.is_finished()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for handle in handles {
+        if handle.is_finished() {
+            // A panic of the reader has already been reported to the run.
+            let _ = handle.join();
+        } else {
+            warn!(
+                "Connector thread {:?} did not stop in {INTERRUPTED_READERS_STOP_TIMEOUT:?}",
+                handle.thread().name().unwrap_or_default()
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)] // XXX
 #[allow(clippy::too_many_arguments)] // XXX
 pub fn run_with_new_dataflow_graph<R, R2>(
@@ -7465,6 +7506,7 @@ where
                 mut flushers,
                 mut pollers,
                 connector_threads,
+                interruptible_connector_threads,
                 connector_monitors,
                 input_probe,
                 output_probe,
@@ -7508,6 +7550,7 @@ where
                     graph.flushers,
                     graph.pollers,
                     graph.connector_threads,
+                    graph.interruptible_connector_threads,
                     graph.connector_monitors,
                     graph.input_probe,
                     graph.output_probe,
@@ -7521,7 +7564,7 @@ where
 
             let mut workload_tracker = WorkloadTracker::new(workload_tracking_window);
             let mut seen_entries = 0;
-            loop {
+            let run_result = catch_unwind(AssertUnwindSafe(|| loop {
                 if failed.load(Ordering::SeqCst) {
                     resume_unwind(Box::new("other worker panicked"));
                 }
@@ -7610,9 +7653,20 @@ where
                         exit(EXIT_CODE_UPSCALE);
                     }
                 }
+            }));
+            if let Err(panic_payload) = run_result {
+                // Dropping the pollers disconnects the readers' channels, so
+                // that the readers stop instead of waiting to send more data.
+                drop(pollers);
+                stop_interruptible_connector_threads(interruptible_connector_threads);
+                resume_unwind(panic_payload);
             }
 
-            for connector_thread in connector_threads {
+            for connector_thread in connector_threads.into_iter().chain(
+                interruptible_connector_threads
+                    .into_iter()
+                    .map(|(handle, _)| handle),
+            ) {
                 connector_thread
                     .join()
                     .expect("connector thread should not panic");

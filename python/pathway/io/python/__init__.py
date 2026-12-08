@@ -351,6 +351,18 @@ class ConnectorSubject(ABC):
         """
         return self._buffer.get()
 
+    def _interrupt_read(self) -> None:
+        """Wakes up a pending :py:meth:`_read`, which then returns ``None``.
+
+        Called by the engine when the computation is stopped before the subject
+        has finished (e.g. on SIGTERM), so that the engine's reader thread can
+        exit before ``pw.run`` returns. Should not be called directly.
+        """
+        try:
+            self._buffer.put_nowait(None)
+        except queue.Full:
+            pass  # a full buffer does not block `_read`
+
     def _is_internal(self) -> bool:
         """
         The Python connector is internal in case it is used to implement an internal
@@ -428,6 +440,7 @@ def _create_python_datasource(
             on_persisted_run=subject.on_persisted_run,
             read=subject._read,
             end=subject.end,
+            interrupt_read=subject._interrupt_read,
             is_internal=subject._is_internal(),
             deletions_enabled=subject._deletions_enabled,
         ),

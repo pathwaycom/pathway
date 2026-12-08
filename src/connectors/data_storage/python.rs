@@ -6,6 +6,7 @@ use std::any::type_name;
 use std::borrow::Borrow;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use log::warn;
@@ -22,13 +23,15 @@ use crate::python_api::PythonSubject;
 
 use super::{
     CommitPossibility, ConversionError, DataEventType, PythonConnectorEventType, ReadError,
-    ReadResult, Reader, ReaderBuilder, ReaderContext, SpecialEvent, StorageType, ValuesMap,
+    ReadResult, Reader, ReaderBuilder, ReaderContext, ReaderInterrupter, SpecialEvent, StorageType,
+    ValuesMap,
 };
 use pyo3::prelude::*;
 
 pub struct PythonReaderBuilder {
     subject: Py<PythonSubject>,
     schema: HashMap<String, Type>,
+    interrupted: Arc<AtomicBool>,
 }
 
 pub struct PythonReader {
@@ -38,6 +41,7 @@ pub struct PythonReader {
     current_external_offset: Arc<[u8]>,
     is_initialized: bool,
     is_finished: bool,
+    interrupted: Arc<AtomicBool>,
 
     #[allow(unused)]
     python_thread_state: PythonThreadState,
@@ -45,14 +49,22 @@ pub struct PythonReader {
 
 impl PythonReaderBuilder {
     pub fn new(subject: Py<PythonSubject>, schema: HashMap<String, Type>) -> Self {
-        Self { subject, schema }
+        Self {
+            subject,
+            schema,
+            interrupted: Arc::new(AtomicBool::new(false)),
+        }
     }
 }
 
 impl ReaderBuilder for PythonReaderBuilder {
     fn build(self: Box<Self>) -> Result<Box<dyn Reader>, ReadError> {
         let python_thread_state = PythonThreadState::new();
-        let Self { subject, schema } = *self;
+        let Self {
+            subject,
+            schema,
+            interrupted,
+        } = *self;
 
         Ok(Box::new(PythonReader {
             subject,
@@ -61,7 +73,22 @@ impl ReaderBuilder for PythonReaderBuilder {
             total_entries_read: 0,
             is_initialized: false,
             is_finished: false,
+            interrupted,
             current_external_offset: vec![].into(),
+        }))
+    }
+
+    fn interrupter(&self) -> Option<ReaderInterrupter> {
+        let interrupted = self.interrupted.clone();
+        let interrupt_read =
+            Python::attach(|py| self.subject.borrow(py).interrupt_read.clone_ref(py));
+        Some(Box::new(move || {
+            interrupted.store(true, Ordering::SeqCst);
+            Python::attach(|py| {
+                if let Err(e) = interrupt_read.call0(py) {
+                    warn!("Failed to interrupt the Python connector: {e}");
+                }
+            });
         }))
     }
 
@@ -151,6 +178,11 @@ impl Reader for PythonReader {
     }
 
     fn read(&mut self) -> Result<ReadResult, ReadError> {
+        // An interrupted reader stops without finishing the subject: `end` would
+        // wait for its `run`, which may never return.
+        if self.interrupted.load(Ordering::SeqCst) {
+            return Ok(ReadResult::Finished);
+        }
         if !self.is_initialized {
             Python::attach(|py| self.subject.borrow(py).start.call0(py))?;
             self.is_initialized = true;
@@ -160,17 +192,16 @@ impl Reader for PythonReader {
         }
 
         Python::attach(|py| {
+            let event = self.subject.borrow(py).read.call0(py)?;
+            if event.is_none(py) {
+                // `_interrupt_read` woke us up, see `interrupter`.
+                return Ok(ReadResult::Finished);
+            }
             let (py_event, key, objects): (
                 PythonConnectorEventType,
                 Option<Value>,
                 HashMap<String, Py<PyAny>>,
-            ) = self
-                .subject
-                .borrow(py)
-                .read
-                .call0(py)?
-                .extract(py)
-                .map_err(ReadError::Py)?;
+            ) = event.extract(py).map_err(ReadError::Py)?;
 
             let event = match py_event {
                 PythonConnectorEventType::Insert => DataEventType::Insert,

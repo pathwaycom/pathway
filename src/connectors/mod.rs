@@ -48,7 +48,8 @@ use crate::retry::RetryConfig;
 
 use data_format::{ParseError, ParseResult, ParsedEvent, ParsedEventWithErrors, Parser};
 use data_storage::{
-    DataEventType, ReadError, ReadResult, Reader, ReaderBuilder, ReaderContext, WriteError, Writer,
+    DataEventType, ReadError, ReadResult, Reader, ReaderBuilder, ReaderContext, ReaderInterrupter,
+    WriteError, Writer,
 };
 
 pub use adaptors::SessionType;
@@ -90,6 +91,7 @@ pub trait CustomReader {
 pub struct StartedConnectorState {
     pub poller: Box<dyn FnMut() -> ControlFlow<(), Option<SystemTime>>>,
     pub input_thread_handle: std::thread::JoinHandle<()>,
+    pub interrupter: Option<ReaderInterrupter>,
     pub connector_monitor: Rc<RefCell<ConnectorMonitor>>,
 }
 
@@ -97,11 +99,13 @@ impl StartedConnectorState {
     pub fn new(
         poller: Box<dyn FnMut() -> ControlFlow<(), Option<SystemTime>>>,
         input_thread_handle: std::thread::JoinHandle<()>,
+        interrupter: Option<ReaderInterrupter>,
         connector_monitor: Rc<RefCell<ConnectorMonitor>>,
     ) -> Self {
         Self {
             poller,
             input_thread_handle,
+            interrupter,
             connector_monitor,
         }
     }
@@ -733,6 +737,7 @@ impl Connector {
             parser.short_description()
         );
         let reader_name = reader.name(unique_name);
+        let interrupter = reader.interrupter();
         let reader_name_2 = reader_name.clone();
         let session_type = parser.session_type();
         let in_connector_group = self.group.is_some();
@@ -983,6 +988,7 @@ impl Connector {
         Ok(StartedConnectorState::new(
             poller,
             input_thread_handle,
+            interrupter,
             cloned_connector_monitor,
         ))
     }

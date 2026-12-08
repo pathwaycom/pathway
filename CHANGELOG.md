@@ -5,6 +5,9 @@ All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
+### Fixed
+- A pipeline reading from `pw.io.python.read` no longer crashes with `Fatal Python error` when it is stopped by SIGTERM, Ctrl+C or an error: `pw.run` now returns only after the connector has stopped using the interpreter.
+
 ## [0.34.0] - 2026-12-08
 
 ### Added
