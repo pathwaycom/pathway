@@ -43,12 +43,13 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ env.PYTHON_VERSION }}
+      - uses: astral-sh/setup-uv@v7
       - name: Install mypy
         run: python -m pip install --upgrade "pip<25.0" && pip install "mypy>=1.10.0,<1.11.0"
       - name: Sync dependencies
         run: |
           python ./.github/ci/get-dependencies.py
-          pip install -r requirements.txt
+          uv pip install --system -r requirements.txt
       - name: Install type stubs
         run: |
           pip install \
