@@ -5,6 +5,8 @@ All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
+## [0.34.0] - 2026-12-08
+
 ### Added
 - JSON input, JSON fields in CSV, MongoDB BSON input, Avro input, and JSON-valued columns from Python/HTTP, SQL and data-lake readers, and Debezium accept nested `pw.Schema` declarations to validate objects and arrays while keeping the column type JSON. Dot and bracket access to declared fields infer their types and decode bytes, dates, durations, pointers, numeric arrays, and wrapped Python objects without explicit conversions. Dot access is also supported for JSON columns without nested schemas. Delta Lake and Iceberg also decode native structs, lists and string-keyed maps into JSON columns. Pulsar registry deduction infers nested metadata and defaults for records, maps and arrays containing them, including named type references and typed dynamic map access.
 - Google Drive reads support parallel file downloads, configurable with `download_threads`.
