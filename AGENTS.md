@@ -135,6 +135,14 @@ You never merge it: merging is the developer's decision.
   when `develop` moves on and the PR starts to conflict. Check
   `gh pr view <number> --json mergeable,mergeStateStatus` as well; a PR that
   is `CONFLICTING` is not green.
+- **Watch for releases.** If the PR adds `CHANGELOG.md` entries and a release
+  lands in `develop` while it is open (a new `## [X.Y.Z]` heading appears in
+  `origin/develop`'s `CHANGELOG.md`), merging still succeeds without a
+  conflict, but the entries end up under the released heading, both when you
+  merge `origin/develop` into the branch and when the PR itself is merged.
+  When you notice a release, merge `origin/develop` into the PR branch, move
+  the PR's entries back under `## [Unreleased]` (see
+  [CHANGELOG](#changelog)), and push.
 - **Update the branch by merging, not rewriting.** To resolve conflicts, or to
   pick up a fix that already landed in `develop`, merge `origin/develop` into
   the PR branch rather than cherry-picking its commits or rebasing. Never
@@ -408,6 +416,14 @@ Less obvious points:
 
 `CHANGELOG.md` follows Keep a Changelog and is written for **Python users
 only**. Add entries under `## [Unreleased]`.
+
+A released section (`## [X.Y.Z] - <date>`) describes what that version
+shipped; never add entries to it. Releases are cut from `develop`, so a PR
+opened before a release and merged after it must still have its entries under
+`## [Unreleased]`: a merge of `origin/develop` that brings in the release can
+silently place them under the released heading. Check with
+`git diff origin/develop -- CHANGELOG.md`: every added line must sit above the
+first `## [X.Y.Z]` heading.
 
 Include: new Python APIs, operators, connectors or parameters; behavior
 changes visible from Python; bug fixes with Python-visible effects; observable
