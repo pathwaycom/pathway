@@ -127,6 +127,14 @@ case.
 When you open a pull request, or push to one, you own it until CI is green.
 You never merge it: merging is the developer's decision.
 
+- **Push first, verify in parallel.** Once a change for the PR is committed
+  and the quick checks from [Required checks](#required-checks) pass, push it
+  right away. Run slow verification (Docker builds, integration suites,
+  benchmarks, end-to-end runs) after the push, while CI runs on the same
+  commit, and push a follow-up commit if it finds a problem. Holding a
+  commit back until a long local check finishes only delays CI, and with it
+  the developer's merge. When you report, say which checks are still
+  running.
 - **Watch it.** Follow every check on the PR — GitHub Actions and the commit
   statuses reported by external CI — until all of them have finished. Use
   `gh pr checks <number> --watch` or poll `gh pr checks` until nothing is
