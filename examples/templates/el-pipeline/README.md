@@ -11,7 +11,7 @@ This projects contains two files:
 - `app.yaml`, the file containing the configuration of the pipelines such as the data sources and data sinks.
 
 ## Prerequisites
-- Python 3.8 or greater
+- Python 3.10 or greater
 - Git
 - Docker (optional, for containerizer execution)
 
