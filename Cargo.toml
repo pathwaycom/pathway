@@ -110,6 +110,9 @@ reqwest-0_12 = { package = "reqwest", version = "0.12.28" }
 rumqttc = { version = "0.25.1", features = ["url", "use-native-tls"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 rust-s3 = { version = "0.39.0", features = ["tokio-native-tls", "fail-on-err"], default-features = false }
+rustls-native-certs = "0.8.4"
+rustls-pki-types = "1.15.1"
+rustls-webpki = "0.103.16"
 schema_registry_converter = { version = "6.1.0", features = ["blocking", "json"] }
 scopeguard = "1.2.0"
 send_wrapper = "0.6.0"

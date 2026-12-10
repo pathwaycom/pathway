@@ -108,6 +108,7 @@ use tokio::runtime::Runtime as TokioRuntime;
 use self::external_index_wrappers::{
     PyBruteForceKnnMetricKind, PyExternalIndexData, PyExternalIndexQuery, PyUSearchMetricKind,
 };
+use self::telemetry::{PyPythonSpan, PyPythonTelemetry};
 use self::threads::PythonThreadState;
 
 use crate::connectors::data_format::avro::{AvroFormatter, AvroParser, AvroSchemaProvider};
@@ -187,6 +188,7 @@ use s3::creds::Credentials as AwsCredentials;
 
 mod external_index_wrappers;
 mod logging;
+mod telemetry;
 pub mod threads;
 
 /// Parses a `RabbitMQ` Streams URI (`rabbitmq-stream://user:pass@host:port/vhost`)
@@ -9844,6 +9846,8 @@ fn engine(_py: Python<'_>, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PySnapshotEvent>()?;
     m.add_class::<PyConnectorGroupDescriptor>()?;
     m.add_class::<TelemetryConfig>()?;
+    m.add_class::<PyPythonTelemetry>()?;
+    m.add_class::<PyPythonSpan>()?;
     m.add_class::<BackfillingThreshold>()?;
     m.add_class::<PyDeltaOptimizerRule>()?;
     m.add_class::<MqttSettings>()?;

@@ -38,9 +38,6 @@ dependencies = [
     "jmespath >= 1.0.1",
     "aiohttp_cors >= 0.7.0",
     "opentelemetry-api >= 1.45.2",
-    # SDK 1.46 removes the LoggingHandler used by graph_runner.telemetry.
-    "opentelemetry-sdk >= 1.45.2, < 1.46.0",
-    "opentelemetry-exporter-otlp-proto-grpc >= 1.45.2",
     "async-lru >= 2.0.4",
     "networkx >= 3.2.1",
     "google-cloud-pubsub >= 2.21.1",
@@ -159,6 +156,9 @@ tests-core = [
     "python-louvain",
     "openapi_spec_validator",
     "kafka-python >= 2.3.2",
+    # the OTLP collector of integration_tests/monitoring
+    "grpcio",
+    "opentelemetry-proto >= 1.45.2",
     "python-magic",
     "pathway[pyfilesystem,sql,airbyte]",
     # Test databases must be readable by the bundled DuckDB 1.x engine;

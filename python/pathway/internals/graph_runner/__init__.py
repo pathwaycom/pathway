@@ -202,7 +202,7 @@ class GraphRunner:
             graph=self._graph,
         )
 
-        with otel.tracer.start_as_current_span("graph_runner.run"):
+        with otel, otel.tracer.start_as_current_span("graph_runner.run"):
             trace_context, trace_parent = telemetry.get_current_context()
 
             context = ScopeContext(

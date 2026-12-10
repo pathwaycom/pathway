@@ -5,6 +5,7 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import certifi
 import grpc
 import pytest
 from cryptography import x509
@@ -52,8 +53,11 @@ def tls_credentials(tmp_path, monkeypatch):
         .sign(key, hashes.SHA256())
         .public_bytes(serialization.Encoding.PEM)
     )
+    # Keep the public roots too: the run validates the license over HTTPS, and
+    # it may be the first run of the process.
     cert_path = tmp_path / "collector.pem"
-    cert_path.write_bytes(cert)
+    with open(certifi.where(), "rb") as public_roots:
+        cert_path.write_bytes(public_roots.read() + b"\n" + cert)
     monkeypatch.setenv("SSL_CERT_FILE", str(cert_path))
     private_key = key.private_bytes(
         serialization.Encoding.PEM,

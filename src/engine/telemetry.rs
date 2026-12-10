@@ -1,6 +1,8 @@
 use opentelemetry::{trace::noop::NoopTracerProvider, InstrumentationScope};
 use std::{
-    sync::Arc,
+    env,
+    ffi::OsString,
+    sync::{Arc, Mutex},
     thread::{Builder, JoinHandle},
     time::{Duration, SystemTime},
 };
@@ -30,6 +32,7 @@ use opentelemetry_sdk::{
 use opentelemetry_semantic_conventions::resource::{
     SERVICE_INSTANCE_ID, SERVICE_NAME, SERVICE_NAMESPACE, SERVICE_VERSION,
 };
+use rustls_pki_types::TrustAnchor;
 use sysinfo::{get_current_pid, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::sync::mpsc;
 use tonic::transport::ClientTlsConfig;
@@ -64,6 +67,54 @@ const LOCAL_DEV_NAMESPACE: &str = "local-dev";
 
 mod exporter;
 use self::exporter::SqliteExporter;
+pub mod python;
+
+/// TLS settings of the OTLP exporters. Loading the platform's root
+/// certificates takes milliseconds and every run builds an exporter per
+/// server, so the roots are loaded once for each value of the variables that
+/// locate them.
+fn exporter_tls_config() -> ClientTlsConfig {
+    type Roots = (
+        (Option<OsString>, Option<OsString>),
+        Arc<Vec<TrustAnchor<'static>>>,
+    );
+    static ROOTS: Mutex<Option<Roots>> = Mutex::new(None);
+
+    let location = (env::var_os("SSL_CERT_FILE"), env::var_os("SSL_CERT_DIR"));
+    let anchors = {
+        let mut roots = ROOTS.lock().unwrap();
+        match roots.as_ref() {
+            Some((loaded_from, anchors)) if *loaded_from == location => anchors.clone(),
+            _ => {
+                let anchors = Arc::new(load_native_roots());
+                *roots = Some((location, anchors.clone()));
+                anchors
+            }
+        }
+    };
+    if anchors.is_empty() {
+        // Let the exporter report that there are no roots to verify against.
+        return ClientTlsConfig::new().with_enabled_roots();
+    }
+    ClientTlsConfig::new().trust_anchors(anchors.iter().cloned())
+}
+
+fn load_native_roots() -> Vec<TrustAnchor<'static>> {
+    let result = rustls_native_certs::load_native_certs();
+    if !result.errors.is_empty() {
+        debug!(
+            "errors occurred when loading native certs: {:?}",
+            result.errors
+        );
+    }
+    // Like the exporters themselves, skip the certificates that do not parse.
+    result
+        .certs
+        .iter()
+        .filter_map(|cert| webpki::anchor_from_trusted_cert(cert).ok())
+        .map(|anchor| anchor.to_owned())
+        .collect()
+}
 
 struct Telemetry {
     pub config: Box<TelemetryEnabled>,
@@ -106,7 +157,7 @@ impl Telemetry {
                 .with_protocol(Protocol::Grpc)
                 .with_endpoint(endpoint)
                 .with_timeout(OPENTELEMETRY_EXPORT_TIMEOUT)
-                .with_tls_config(ClientTlsConfig::new().with_enabled_roots())
+                .with_tls_config(exporter_tls_config())
                 .build()
                 .expect("exporter initialization should not fail");
 
@@ -131,7 +182,7 @@ impl Telemetry {
                 .with_protocol(Protocol::Grpc)
                 .with_endpoint(endpoint)
                 .with_timeout(OPENTELEMETRY_EXPORT_TIMEOUT)
-                .with_tls_config(ClientTlsConfig::new().with_enabled_roots())
+                .with_tls_config(exporter_tls_config())
                 .build()
                 .expect("exporter initialization should not fail");
 

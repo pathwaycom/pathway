@@ -1137,6 +1137,44 @@ class TelemetryConfig:
     ) -> TelemetryConfig: ...
     def with_trace_parent(self, trace_parent: str | None) -> TelemetryConfig: ...
 
+class PythonTelemetry:
+    def __init__(self, config: TelemetryConfig, *, python_version: str) -> None: ...
+    def start_span(
+        self,
+        name: str,
+        *,
+        parent: tuple[int, int, int, bool] | None = None,
+        attributes: dict[str, bool | int | float | str | list[str]] | None = None,
+    ) -> PythonSpan | None: ...
+    def emit_log(
+        self,
+        *,
+        scope: str,
+        timestamp_ns: int,
+        observed_timestamp_ns: int,
+        severity_number: int,
+        severity_text: str,
+        body: Any,
+        attributes: dict[str, Any],
+        trace_context: tuple[int, int, int] | None = None,
+    ) -> None: ...
+    def close(self) -> None: ...
+    @staticmethod
+    def wait_for_pending_exports() -> None: ...
+
+class PythonSpan:
+    trace_id: int
+    span_id: int
+    trace_flags: int
+    def record_exception(
+        self,
+        exception_type: str,
+        message: str,
+        stacktrace: str,
+        status_description: str,
+    ) -> None: ...
+    def end(self) -> None: ...
+
 class ExternalIndexFactory:
     @staticmethod
     def usearch_knn_factory(
