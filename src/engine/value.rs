@@ -497,6 +497,14 @@ impl From<ArcStr> for Value {
     }
 }
 
+impl<const N: usize> From<[Value; N]> for Value {
+    fn from(t: [Value; N]) -> Self {
+        // Moves the elements into the tuple; `From<&[Value]>` would clone
+        // them first.
+        Self::Tuple(Arc::from(t))
+    }
+}
+
 impl From<&[Value]> for Value {
     fn from(t: &[Value]) -> Self {
         Self::Tuple(t.into())

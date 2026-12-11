@@ -1398,7 +1398,7 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
                         DataError::KeyMissingInOutputTable(key).into(),
                         &trace,
                     );
-                    (key, Value::from([values, Value::Error].as_slice()))
+                    (key, Value::from([values, Value::Error]))
                 });
         Ok(output.concat(&filled))
     }
@@ -2205,10 +2205,7 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
         let result = new_values_arranged.join_core(
             &original_values_arranged,
             |key, new_values, orig_values| {
-                once((
-                    *key,
-                    Value::from([new_values.clone(), orig_values.clone()].as_slice()),
-                ))
+                once((*key, Value::from([new_values.clone(), orig_values.clone()])))
             },
         );
 
@@ -2774,7 +2771,7 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
                 |_source_key, (result_key, result_row), to_ix_row| {
                     once((
                         *result_key,
-                        Value::from([result_row.clone(), to_ix_row.clone()].as_slice()),
+                        Value::from([result_row.clone(), to_ix_row.clone()]),
                     ))
                 },
             );
@@ -2808,7 +2805,7 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
             IxKeyPolicy::ForwardNone => {
                 let none_keys =
                     key_table_extracted.flat_map(move |(key, (values, value))| match value {
-                        Value::None => Some((key, Value::from([values, Value::None].as_slice()))),
+                        Value::None => Some((key, Value::from([values, Value::None]))),
                         _ => None,
                     });
                 new_table.concat(&none_keys)
@@ -3422,10 +3419,7 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
                     };
                     if let Some(is_upsert) = is_upsert {
                         result.push((
-                            (
-                                key,
-                                Value::from([values, Value::Bool(is_upsert)].as_slice()),
-                            ),
+                            (key, Value::from([values, Value::Bool(is_upsert)])),
                             time.clone(),
                             DIFF_INSERTION,
                         ));
@@ -3913,6 +3907,7 @@ where
 }
 
 impl<S: MaybeTotalScope> DataflowGraphInner<S> {
+    #[allow(clippy::too_many_lines)]
     fn group_by_table(
         &mut self,
         table_handle: TableHandle,
@@ -3942,24 +3937,33 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
         let error_logger = self.create_error_logger()?;
         let trace = table_properties.trace();
         let with_new_key = table.values().flat_map(move |(key, values)| {
-            let new_key_parts: Vec<Value> = grouping_columns_paths
-                .iter()
-                .map(|path| path.extract(&key, &values))
-                .collect::<Result<_>>()
-                .unwrap_with_reporter(&error_reporter_1);
-            let new_key = if new_key_parts.contains(&Value::Error) {
-                error_logger.log_error_with_trace(DataError::ErrorInGroupby.into(), &trace);
-                None
-            } else if set_id {
-                Some(
-                    new_key_parts
-                        .first()
-                        .unwrap()
-                        .as_pointer()
-                        .unwrap_with_reporter(&error_reporter_1),
-                )
+            let new_key = if set_id {
+                // The single grouping column is the group's pointer itself:
+                // no key parts to gather and hash.
+                let part = grouping_columns_paths[0]
+                    .extract(&key, &values)
+                    .unwrap_with_reporter(&error_reporter_1);
+                if matches!(part, Value::Error) {
+                    error_logger.log_error_with_trace(DataError::ErrorInGroupby.into(), &trace);
+                    None
+                } else {
+                    Some(part.as_pointer().unwrap_with_reporter(&error_reporter_1))
+                }
             } else {
-                Some(shard_policy.generate_key(&new_key_parts))
+                let new_key_parts: Vec<Value> = grouping_columns_paths
+                    .iter()
+                    .map(|path| path.extract(&key, &values))
+                    .collect::<Result<_>>()
+                    .unwrap_with_reporter(&error_reporter_1);
+                if new_key_parts
+                    .iter()
+                    .any(|part| matches!(part, Value::Error))
+                {
+                    error_logger.log_error_with_trace(DataError::ErrorInGroupby.into(), &trace);
+                    None
+                } else {
+                    Some(shard_policy.generate_key(&new_key_parts))
+                }
             };
             Some((key, new_key?, values))
         });
@@ -3975,7 +3979,9 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
                         .map(|path| path.extract(&key, &values))
                         .try_collect()
                         .unwrap_with_reporter(&error_reporter_2);
-                    if new_values.contains(&Value::Error) && data.skip_errors {
+                    if data.skip_errors
+                        && new_values.iter().any(|value| matches!(value, Value::Error))
+                    {
                         None
                     } else {
                         Some((key, new_key, new_values))
