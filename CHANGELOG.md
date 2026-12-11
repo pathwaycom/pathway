@@ -9,6 +9,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Pathway no longer depends on `opentelemetry-sdk` and `opentelemetry-exporter-otlp-proto-grpc`, so it no longer caps `opentelemetry-sdk` below 1.46.0. The spans and logs of a run are now exported by the engine, the same way as its metrics; what reaches the telemetry and monitoring servers is unchanged.
 
 ### Fixed
+- `pw.io.postgres.write` and `pw.io.postgres.read` no longer drop their connection with `Connection timed out (os error 110)` when PostgreSQL takes more than 0.3 seconds to accept data, for example during a large `COPY`: since 0.34.0 the default `tcp_user_timeout` of 5 minutes, or a value set in `postgres_settings`, was applied a thousand times shorter.
 - A pipeline reading from `pw.io.python.read` no longer crashes with `Fatal Python error` when it is stopped by SIGTERM, Ctrl+C or an error: `pw.run` now returns only after the connector has stopped using the interpreter.
 
 ## [0.34.0] - 2026-12-08

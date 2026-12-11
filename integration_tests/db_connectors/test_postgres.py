@@ -4972,6 +4972,88 @@ def test_psql_replication_connection_string_url_builder(input_settings, expected
     assert _replication_connection_string_from_settings(input_settings) == expected_url
 
 
+def test_psql_write_keeps_connection_while_server_pauses_mid_copy(postgres):
+    """When the server stops reading in the middle of a ``COPY`` for a
+    couple of seconds (a slow trigger, a lock wait, an I/O stall), the
+    writer waits for it on the same connection: the default
+    ``tcp_user_timeout`` of five minutes is not cut short, and every row is
+    written once.
+    """
+    n_rows = 1_000_000
+    ddl = (
+        "CREATE TABLE {t} ("
+        "  k BIGINT NOT NULL, name TEXT NOT NULL,"
+        "  time BIGINT NOT NULL, diff SMALLINT NOT NULL)"
+    )
+    with postgres.temporary_table(ddl) as table_name:
+        function_name = f"{table_name}_pause"
+        # Called for one row in a thousand; the 50th call of a session (so
+        # about 50 000 rows into the COPY, with megabytes still to come)
+        # sleeps for 2 seconds, during which the backend reads nothing.
+        # Every reconnect starts a new session and pauses again.
+        postgres.cursor.execute(
+            f"""
+            CREATE FUNCTION {function_name}() RETURNS trigger AS $$
+            DECLARE
+                calls int := coalesce(
+                    nullif(current_setting('pathway_test.calls', true), ''), '0'
+                )::int + 1;
+            BEGIN
+                PERFORM set_config('pathway_test.calls', calls::text, false);
+                IF calls = 50 THEN
+                    PERFORM pg_sleep(2);
+                END IF;
+                RETURN NEW;
+            END
+            $$ LANGUAGE plpgsql
+            """
+        )
+        try:
+            postgres.cursor.execute(
+                f"CREATE TRIGGER {table_name}_pause BEFORE INSERT ON {table_name} "
+                f"FOR EACH ROW WHEN (NEW.k % 1000 = 0) "
+                f"EXECUTE FUNCTION {function_name}()"
+            )
+            pw.io.postgres.write(
+                pw.debug.table_from_pandas(
+                    pd.DataFrame(
+                        {
+                            "k": np.arange(n_rows, dtype=np.int64),
+                            "name": [f"row-{i}" for i in range(n_rows)],
+                        }
+                    )
+                ),
+                postgres_settings=POSTGRES_SETTINGS,
+                table_name=table_name,
+                init_mode="default",
+            )
+            run()
+            postgres.cursor.execute(
+                f"SELECT count(*), count(DISTINCT k) FROM {table_name}"
+            )
+            assert postgres.cursor.fetchone() == (n_rows, n_rows)
+        finally:
+            postgres.cursor.execute(f"DROP TABLE IF EXISTS {table_name}")
+            postgres.cursor.execute(f"DROP FUNCTION IF EXISTS {function_name}()")
+
+
+def test_psql_connection_string_keeps_tcp_user_timeout_in_milliseconds():
+    """The static reader and the writer get ``tcp_user_timeout`` in libpq's
+    unit, milliseconds, which is also how their connection-string parser
+    reads it: the five-minute default stays five minutes, and a user's value
+    reaches the connection unchanged.
+    """
+    from pathway.io.postgres import (
+        _augment_postgres_settings,
+        _connection_string_from_settings,
+    )
+
+    default = _connection_string_from_settings(_augment_postgres_settings({}, None))
+    assert "tcp_user_timeout='300000'" in default.split()
+    explicit = _connection_string_from_settings({"tcp_user_timeout": "45000"})
+    assert explicit.split() == ["tcp_user_timeout='45000'"]
+
+
 def test_psql_augment_postgres_settings_injects_pathway_defaults():
     """``_augment_postgres_settings`` is the central hook that adds
     Pathway-managed defaults to ``postgres_settings`` — currently

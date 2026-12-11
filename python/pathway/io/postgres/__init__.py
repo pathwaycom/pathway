@@ -73,8 +73,7 @@ def _build_application_name(unique_name: str | None) -> str:
 # ``tcp_user_timeout``: milliseconds). The streaming reader goes
 # through libpq directly, so the URL form accepts them verbatim.
 # The static reader/writer KV form is consumed by a parser whose
-# name set and ``tcp_user_timeout`` unit differ from libpq — those
-# differences are absorbed inside
+# name set differs from libpq — that difference is absorbed inside
 # :func:`_connection_string_from_settings`, so the same libpq-style
 # dict produces equivalent TCP-keepalive behavior on both paths.
 #
@@ -111,26 +110,13 @@ _LIBPQ_TIMEOUT_DEFAULTS = {
 # KV form consumed by the static reader/writer. The streaming reader
 # goes through libpq (URL form) and accepts the libpq spellings
 # verbatim; the KV parser does not — it spells ``keepalives_count``
-# as ``keepalives_retries`` and interprets ``tcp_user_timeout`` as
-# seconds, not the milliseconds documented in libpq. Translating
-# here lets the user (and the defaults above) speak a single
-# libpq-canonical dialect.
+# as ``keepalives_retries``. Translating here lets the user (and the
+# defaults above) speak a single libpq-canonical dialect. Values pass
+# through unchanged: the KV parser reads ``tcp_user_timeout`` in
+# milliseconds, as libpq does.
 _KV_KEY_RENAME = {
     "keepalives_count": "keepalives_retries",
 }
-
-
-def _kv_translate_value(key: str, value):
-    """Apply libpq → KV-parser unit conversions for select keys.
-    Returns the value unchanged when no translation applies.
-    """
-    if key == "tcp_user_timeout":
-        try:
-            ms = int(str(value))
-        except (TypeError, ValueError):
-            return value
-        return str(ms // 1000)
-    return value
 
 
 def _augment_postgres_settings(settings: dict, unique_name: str | None) -> dict:
@@ -151,8 +137,7 @@ def _connection_string_from_settings(settings: dict):
     out = []
     for k, v in settings.items():
         kv_key = _KV_KEY_RENAME.get(k, k)
-        kv_value = _kv_translate_value(k, v)
-        out.append(f"{kv_key}={_quote_libpq_value(kv_value)}")
+        out.append(f"{kv_key}={_quote_libpq_value(v)}")
     return " ".join(out)
 
 
