@@ -167,6 +167,50 @@ Additional rules:
   scope.
 - New transitive crates must pass `cargo deny check licenses`.
 
+### Audit behavior changes of every version that moves
+
+Reading a changelog to *justify* a bump is not enough: the same entries can
+change behavior that Pathway's code relies on, and a fix in a library breaks
+the code that worked around the old behavior. Pathway 0.34.0 shipped such a
+regression: `tokio-postgres` 0.7.18 → 0.7.19 — a patch release, taken for its
+fixes — started to read `tcp_user_timeout` in a connection string as
+milliseconds instead of seconds. Pathway's Python side still divided the
+libpq-style milliseconds by 1000 for the old parser, so the default
+five-minute timeout became 300 ms, and the Postgres connectors dropped their
+connections whenever the server paused for longer. The unit tests checked
+only the settings dictionary, not what the library finally received, and the
+integration tests never paused the server, so everything stayed green.
+
+Therefore, after all bumps are chosen:
+
+1. **List every version that moved**, from the lock diff, not from the list
+   of crates you chose: `git diff -- Cargo.lock` (and the installed Python
+   versions before and after). Bumping one crate pulls up others; each one
+   counts, patch releases included.
+2. **Read the changelog of each moved version range for behavior changes**,
+   whatever the reason for the bump: units and defaults (timeouts, sizes,
+   intervals), parsing of configuration and connection strings, retry and
+   reconnection semantics, error types and messages Pathway matches on,
+   serialization and wire formats, ordering, rounding, time zones, feature
+   flags turned on or off. Fixed bugs count as behavior changes.
+3. **Find Pathway code that depends on each change**: grep both the Rust
+   engine and the Python package (`python/pathway/io/`, `xpacks/`), which
+   often build strings or options that a Rust library parses. Search for the
+   option or API name, and for comments that describe the library's old
+   behavior or a workaround (`interprets`, `unlike libpq`, `workaround`,
+   `seconds`, `milliseconds`, the crate's name).
+4. **Adapt the code in the same change**, and add a test that pins the
+   effective value at the boundary — what the library actually receives or
+   does (the final connection string, the socket option, the bytes written)
+   — rather than an intermediate value of ours. Where a unit test cannot
+   reach the boundary, add an integration test that exercises the changed
+   behavior (e.g. a server that pauses longer than the old wrong value).
+5. If the dependency cannot be adapted to right away, do not take that bump;
+   revert it and record why.
+
+The report lists every behavior change found and what was done about it,
+including "checked, Pathway does not depend on it".
+
 ## Phase 3 — Python packages
 
 Python dependencies in `public/pathway/pyproject.toml`
@@ -188,6 +232,9 @@ loosely, with lower and sometimes upper bounds. Requirements files under
 - Find candidates with `pip index versions <pkg>` or the PyPI JSON API; check
   advisories with `pip-audit` if available. Read changelogs from the
   project's release notes or `CHANGELOG`.
+- Audit the behavior changes of every package whose version moved, the same
+  way as for Rust crates (Phase 2, "Audit behavior changes of every version
+  that moves").
 
 Install the new versions into the development environment before testing, so
 the tests actually run against what you declared.
@@ -271,9 +318,9 @@ skill — not to a file and not as an artifact. Structure:
 1. **Rust toolchain**: old → new, every file changed, places found but
    intentionally left unchanged, lint fixes made (briefly, by kind).
 2. **Rust crates**: a table of every crate considered —
-   `crate | old → new (or "skipped") | reason | changelog link`. Include
-   transitive crates that were bumped and crates that were skipped because of
-   an inline constraint.
+   `crate | old → new (or "skipped") | reason | behavior changes and what was done | changelog link`.
+   Include transitive crates that moved and crates that were skipped because
+   of an inline constraint.
 3. **Python packages**: the same table, noting whether the lower or the upper
    bound moved.
 4. **Reverted bumps**: what failed and why.
@@ -287,6 +334,8 @@ skill — not to a file and not as an artifact. Structure:
 ## What not to do
 
 - Do not upgrade for the sake of upgrading.
+- Do not treat a patch release, or a bump made for a security fix, as free of
+  behavior changes: audit it like any other.
 - Do not run a blanket `cargo update` or `pip install -U` over everything.
 - Do not touch pins that are not part of regular upgrades (Dockerfiles,
   experimental projects, `third_party/`, vendored forks, example
