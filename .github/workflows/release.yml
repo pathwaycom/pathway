@@ -265,6 +265,20 @@ jobs:
           # present: a stale uv cache on a runner may only hold a pre-release
           # (e.g. 3.14.0a4), whose ABI differs from the final release and
           # crashes extensions built for the stable cp314 ABI.
+          # Regular abi3 wheels require a GIL-enabled interpreter. A runner
+          # may also have a newer free-threaded build of the same minor version.
+          # A request that already names a variant (3.14t, 3.14+freethreaded)
+          # is kept as is.
+          PYTHON_REQUEST="${{ matrix.test-config.python-version }}"
+          [[ "$PYTHON_REQUEST" == *t || "$PYTHON_REQUEST" == *+* ]] || PYTHON_REQUEST="${PYTHON_REQUEST}+gil"
+          if ! uv python find --no-python-downloads "$PYTHON_REQUEST" >/dev/null 2>&1; then
+            # Install into a job-local directory rather than replacing a shared
+            # runner installation that another job may be using.
+            export UV_PYTHON_INSTALL_DIR="$RUNNER_TEMP/uv-python-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB"
+            echo "UV_PYTHON_INSTALL_DIR=$UV_PYTHON_INSTALL_DIR" >> "$GITHUB_ENV"
+            export UV_PYTHON_INSTALL_BIN=0
+            echo "UV_PYTHON_INSTALL_BIN=0" >> "$GITHUB_ENV"
+          fi
           uv python install "${{ matrix.test-config.python-version }}"
           # Airbyte connectors run in an isolated, supported interpreter.
           uv python install "3.10"
@@ -274,7 +288,9 @@ jobs:
           set -ex
           ENV_NAME="testenv_${{ matrix.test-config.python-version }}_${{ matrix.test-config.extra }}"
           rm -rf "${ENV_NAME}"
-          uv venv --seed --python "${{ matrix.test-config.python-version }}" "${ENV_NAME}"
+          PYTHON_REQUEST="${{ matrix.test-config.python-version }}"
+          [[ "$PYTHON_REQUEST" == *t || "$PYTHON_REQUEST" == *+* ]] || PYTHON_REQUEST="${PYTHON_REQUEST}+gil"
+          uv venv --seed --python "$PYTHON_REQUEST" "${ENV_NAME}"
           source "${ENV_NAME}/bin/activate"
           export PATHWAY_AIRBYTE_PYTHON=$(uv python find "3.10")
           WHEEL=(./wheels/pathway-*.whl)
@@ -359,6 +375,20 @@ jobs:
           # present: a stale uv cache on a runner may only hold a pre-release
           # (e.g. 3.14.0a4), whose ABI differs from the final release and
           # crashes extensions built for the stable cp314 ABI.
+          # Regular abi3 wheels require a GIL-enabled interpreter. A runner
+          # may also have a newer free-threaded build of the same minor version.
+          # A request that already names a variant (3.14t, 3.14+freethreaded)
+          # is kept as is.
+          PYTHON_REQUEST="${{ matrix.test-config.python-version }}"
+          [[ "$PYTHON_REQUEST" == *t || "$PYTHON_REQUEST" == *+* ]] || PYTHON_REQUEST="${PYTHON_REQUEST}+gil"
+          if ! uv python find --no-python-downloads "$PYTHON_REQUEST" >/dev/null 2>&1; then
+            # Install into a job-local directory rather than replacing a shared
+            # runner installation that another job may be using.
+            export UV_PYTHON_INSTALL_DIR="$RUNNER_TEMP/uv-python-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB"
+            echo "UV_PYTHON_INSTALL_DIR=$UV_PYTHON_INSTALL_DIR" >> "$GITHUB_ENV"
+            export UV_PYTHON_INSTALL_BIN=0
+            echo "UV_PYTHON_INSTALL_BIN=0" >> "$GITHUB_ENV"
+          fi
           uv python install "${{ matrix.test-config.python-version }}"
           # Airbyte connectors run in an isolated, supported interpreter.
           uv python install "3.10"
@@ -368,7 +398,9 @@ jobs:
           set -ex
           ENV_NAME="testenv_${{ matrix.test-config.python-version }}_${{ matrix.test-config.extra }}"
           rm -rf "${ENV_NAME}"
-          uv venv --seed --python "${{ matrix.test-config.python-version }}" "${ENV_NAME}"
+          PYTHON_REQUEST="${{ matrix.test-config.python-version }}"
+          [[ "$PYTHON_REQUEST" == *t || "$PYTHON_REQUEST" == *+* ]] || PYTHON_REQUEST="${PYTHON_REQUEST}+gil"
+          uv venv --seed --python "$PYTHON_REQUEST" "${ENV_NAME}"
           source "${ENV_NAME}/bin/activate"
           export PATHWAY_AIRBYTE_PYTHON=$(uv python find "3.10")
           if [[ "${{ matrix.os }}" == 'selfhosted-macOS' ]]; then
