@@ -1339,38 +1339,68 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
         Ok(())
     }
 
-    fn make_output_keys_match_input_keys(
+    /// Appends to `output` the rows that a join left out, as `[row, Error]`,
+    /// reporting each of them: a pointer with no target row, or a key of the
+    /// new universe with no row in the table it overrides.
+    ///
+    /// `missing` are the lookup keys of those rows, with any multiplicity,
+    /// as the difference of the keys that went into the join and the keys
+    /// that came out: it consolidates `(Key, ())` updates, a `u128`
+    /// comparison per row and no clone. The former difference of full rows
+    /// compared and cloned every row of the table for every update, which
+    /// in an iterative pipeline is the whole table per step. The missing
+    /// rows themselves (normally none) are read from `rows`, an arrangement
+    /// the caller already has, so nothing new is retained.
+    fn fill_in_missing_rows<V>(
         &self,
-        input_values: &Values<S>,
-        output_collection: &Collection<S, (Key, Value)>,
+        output: &Collection<S, (Key, Value)>,
+        missing: &Collection<S, Key>,
+        rows: &ArrangedByKey<S, Key, V>,
+        row_of: impl Fn(&Key, &V) -> (Key, Value) + 'static,
         trace: Arc<Trace>,
-    ) -> Result<Collection<S, (Key, Value)>> {
-        let leftover_values = input_values.concat(
-            &output_collection
-                .map_named(
-                    "restrict_or_override_table_universe::compare",
-                    |(key, values)| {
-                        (
-                            key,
-                            values.as_tuple().expect("values should be a tuple")[0].clone(),
-                        )
-                    },
-                )
-                .negate(),
-        );
+    ) -> Result<Collection<S, (Key, Value)>>
+    where
+        V: ExchangeData,
+    {
+        let missing_arranged: ArrangedBySelf<S, Key> =
+            missing.arrange_named("fill_in_missing_rows::missing");
+        let missing_distinct: ArrangedBySelf<S, Key> = missing_arranged
+            .distinct()
+            .arrange_named("fill_in_missing_rows::distinct");
         let error_logger = self.create_error_logger()?;
-        Ok(
-            output_collection.concat(&leftover_values.consolidate().map_named(
-                "restrict_or_override_table_universe::fill",
-                move |(key, new_values)| {
+        let filled = missing_distinct.join_core(rows, move |lookup_key, (), row| {
+            once(row_of(lookup_key, row))
+        });
+        // Restored missing rows initialize the join state, but must not be
+        // reported as new errors. Use the wrapper directly to avoid allocating
+        // another persistent state id and changing existing snapshot names.
+        let filled: Collection<S, (Key, Value)> = if self
+            .persistence_wrapper
+            .get_persistence_config()
+            .is_some_and(|config| {
+                matches!(config.persistence_mode, PersistenceMode::OperatorPersisting)
+            }) {
+            self.persistence_wrapper
+                .filter_out_persisted(filled.into())
+                .into()
+        } else {
+            filled
+        };
+        // `join_core` may emit an update and its retraction at the same time,
+        // e.g. when a key stops being missing while its row changes. Report
+        // only the net updates, so that each logged error is one that a
+        // consolidated output carries. Normally empty, so this costs nothing.
+        let filled =
+            filled
+                .consolidate()
+                .map_named("fill_in_missing_rows::fill", move |(key, values)| {
                     error_logger.log_error_with_trace(
                         DataError::KeyMissingInOutputTable(key).into(),
                         &trace,
                     );
-                    (key, Value::from([new_values, Value::Error].as_slice()))
-                },
-            )),
-        )
+                    (key, Value::from([values, Value::Error].as_slice()))
+                });
+        Ok(output.concat(&filled))
     }
 
     fn static_universe(&mut self, keys: Vec<Key>) -> Result<UniverseHandle> {
@@ -2171,23 +2201,37 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
             .tables
             .get(original_table_handle)
             .ok_or(Error::InvalidTableHandle)?;
-        let new_table = self
-            .tables
-            .get(new_table_handle)
-            .ok_or(Error::InvalidTableHandle)?;
 
-        let result = new_values_arranged
-            .join_core(&original_values_arranged, |key, new_values, orig_values| {
+        let result = new_values_arranged.join_core(
+            &original_values_arranged,
+            |key, new_values, orig_values| {
                 once((
                     *key,
                     Value::from([new_values.clone(), orig_values.clone()].as_slice()),
                 ))
-            })
-            .filter_out_persisted(&mut self.persistence_wrapper)?;
+            },
+        );
 
         let trace = table_properties.trace();
-        let result =
-            self.make_output_keys_match_input_keys(new_table.values(), &result, trace.clone())?;
+        // A key of the new universe with no row in the original table: its
+        // row is missing from the join output.
+        let output_keys = result.map_named(
+            "restrict_or_override_table_universe::output_keys",
+            |(key, _values)| key,
+        );
+        // Include restored keys and join rows when rebuilding missing-key state.
+        // Strip restoration updates only after the fallback rows are computed.
+        let input_keys = new_values_arranged.as_collection(|key, _values| *key);
+        let missing_keys = input_keys.concat(&output_keys.negate());
+        let result = self
+            .fill_in_missing_rows(
+                &result,
+                &missing_keys,
+                &new_values_arranged,
+                |key, new_values| (*key, new_values.clone()),
+                trace.clone(),
+            )?
+            .filter_out_persisted(&mut self.persistence_wrapper)?;
 
         if !self.ignore_asserts && same_universes {
             self.assert_input_keys_match_output_keys(original_table.keys(), &result, trace)?;
@@ -2676,15 +2720,17 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
 
         let error_reporter = self.error_reporter.clone();
 
-        let key_table_extracted =
-            key_table
-                .values()
-                .map_named("ix_table extracting key values", move |(key, values)| {
+        let key_table_extracted = key_table
+            .values()
+            .map_named("ix_table extracting key values", {
+                let key_column_path = key_column_path.clone();
+                move |(key, values)| {
                     let value = key_column_path
                         .extract(&key, &values)
                         .unwrap_with_reporter(&error_reporter);
                     (key, (values, value))
-                });
+                }
+            });
 
         let error_reporter = self.error_reporter.clone();
         let values_to_keys = match ix_key_policy {
@@ -2714,14 +2760,16 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
                 )
                 .maybe_persist(self, "ix")?
                 .arrange();
-            valued_to_keys_arranged.join_core(
-                &to_ix_table_values_arranged,
-                |_source_key, result_key, to_ix_row| once((*result_key, to_ix_row.clone())),
-            )
+            valued_to_keys_arranged
+                .join_core(
+                    &to_ix_table_values_arranged,
+                    |_source_key, result_key, to_ix_row| once((*result_key, to_ix_row.clone())),
+                )
+                .filter_out_persisted(&mut self.persistence_wrapper)?
         } else {
             let values_to_keys_arranged: ArrangedByKey<S, Key, (Key, Value)> =
                 values_to_keys.maybe_persist(self, "ix")?.arrange();
-            values_to_keys_arranged.join_core(
+            let joined = values_to_keys_arranged.join_core(
                 &to_ix_table_values_arranged,
                 |_source_key, (result_key, result_row), to_ix_row| {
                     once((
@@ -2729,9 +2777,33 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
                         Value::from([result_row.clone(), to_ix_row.clone()].as_slice()),
                     ))
                 },
-            )
-        }
-        .filter_out_persisted(&mut self.persistence_wrapper)?;
+            );
+            // A pointer with no target row: its rows are missing from the
+            // join output. The pointers that came out are read back from
+            // the key table's row inside each output row.
+            // Rebuild missing-pointer state from restored rows as well as live
+            // updates; otherwise a newly resolved pointer inserts an error row.
+            let used_pointers = values_to_keys_arranged.as_collection(|pointer, _row| *pointer);
+            let error_reporter = self.error_reporter.clone();
+            let matched_pointers =
+                joined.map_named("ix::matched_pointers", move |(key, values)| {
+                    let key_row = &values.as_tuple().expect("ix output is a tuple")[0];
+                    key_column_path
+                        .extract(&key, key_row)
+                        .unwrap_with_reporter(&error_reporter)
+                        .as_pointer()
+                        .unwrap_with_reporter(&error_reporter)
+                });
+            let missing_pointers = used_pointers.concat(&matched_pointers.negate());
+            self.fill_in_missing_rows(
+                &joined,
+                &missing_pointers,
+                &values_to_keys_arranged,
+                |_pointer, (key, values)| (*key, values.clone()),
+                table_properties.trace(),
+            )?
+            .filter_out_persisted(&mut self.persistence_wrapper)?
+        };
         let new_table = match ix_key_policy {
             IxKeyPolicy::ForwardNone => {
                 let none_keys =
@@ -2742,19 +2814,6 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
                 new_table.concat(&none_keys)
             }
             _ => new_table,
-        };
-        let new_table = if ix_key_policy == IxKeyPolicy::SkipMissing {
-            new_table
-        } else {
-            let key_table = self
-                .tables
-                .get(key_handle)
-                .ok_or(Error::InvalidTableHandle)?;
-            self.make_output_keys_match_input_keys(
-                key_table.values(),
-                &new_table,
-                table_properties.trace(),
-            )?
         };
 
         Ok(self
