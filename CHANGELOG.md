@@ -6,6 +6,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Changed
+- `pw.io.postgres.write` now sends the rows of a batch to PostgreSQL while the batch is still being prepared, instead of after it, so PostgreSQL ingests them in parallel with Pathway. Writing large batches is up to a third faster.
+- When a value cannot be written into its PostgreSQL column, the error of `pw.io.postgres.write` now names the column and the table, together with the cause.
 - Pathway no longer depends on `opentelemetry-sdk` and `opentelemetry-exporter-otlp-proto-grpc`, so it no longer caps `opentelemetry-sdk` below 1.46.0. The spans and logs of a run are now exported by the engine, the same way as its metrics; what reaches the telemetry and monitoring servers is unchanged.
 
 ### Fixed

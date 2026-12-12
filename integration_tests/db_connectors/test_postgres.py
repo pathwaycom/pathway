@@ -3,6 +3,7 @@ import datetime
 import json
 import multiprocessing
 import os
+import re
 import threading
 import uuid
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import psycopg2
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -2722,8 +2724,7 @@ def test_psql_write_str_to_uuid_column_invalid_value_errors_cleanly(postgres):
     the underlying ``uuid::Error`` message (invalid length / character),
     not an opaque engine-worker ``db error`` panic. This pins the
     contract that the UUID-specific branch in ``impl ToSql for Value``
-    propagates parse failures through the normal
-    ``PostgresError::PsqlQueryFailed`` path.
+    propagates parse failures through the writer's normal error path.
     """
     ddl = (
         "CREATE TABLE {t} ("
@@ -2751,6 +2752,181 @@ def test_psql_write_str_to_uuid_column_invalid_value_errors_cleanly(postgres):
             match=r"invalid (length|character)|error serializing parameter",
         ):
             run()
+
+
+def test_psql_write_unencodable_value_names_column_and_writes_nothing(postgres):
+    """A value that cannot be encoded for its destination column must fail
+    the write with an error naming that column and the table, together with
+    the root cause, and must not commit any row of the batch: the rows before
+    the bad one stay uncommitted and no partially encoded row reaches the
+    table.
+    """
+    ddl = (
+        "CREATE TABLE {t} ("
+        "  k BIGINT NOT NULL, id UUID,"
+        "  time BIGINT NOT NULL, diff SMALLINT NOT NULL)"
+    )
+
+    class S(pw.Schema):
+        k: int
+        id: str
+
+    with postgres.temporary_table(ddl) as table_name:
+        table = pw.debug.table_from_rows(
+            S,
+            [
+                (1, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+                (2, "not-a-valid-uuid"),
+                (3, "b1ffcd00-1d1c-5fa9-cc7e-7cc0ce491b22"),
+            ],
+        )
+        pw.io.postgres.write(
+            table,
+            postgres_settings=POSTGRES_SETTINGS,
+            table_name=table_name,
+            init_mode="default",
+        )
+        with pytest.raises(Exception) as exc_info:
+            run()
+        message = str(exc_info.value)
+        assert 'column "id"' in message, message
+        assert table_name in message, message
+        assert re.search(r"invalid (length|character)", message), message
+
+        postgres.cursor.execute(f"SELECT count(*) FROM {table_name}")
+        assert postgres.cursor.fetchone() == (0,)
+
+
+def _large_stream_table(n_rows: int) -> pw.Table:
+    return pw.debug.table_from_pandas(
+        pd.DataFrame(
+            {
+                "k": np.arange(n_rows, dtype=np.int64),
+                "name": [f"row-{i}" for i in range(n_rows)],
+            }
+        )
+    )
+
+
+def test_psql_write_large_batch_streams_every_row_once(postgres):
+    """A batch far larger than one network chunk is streamed into the
+    table while it is being encoded; every row lands exactly once, with its
+    values intact.
+    """
+    n_rows = 300_000
+    ddl = (
+        "CREATE TABLE {t} ("
+        "  k BIGINT NOT NULL, name TEXT NOT NULL,"
+        "  time BIGINT NOT NULL, diff SMALLINT NOT NULL)"
+    )
+    with postgres.temporary_table(ddl) as table_name:
+        pw.io.postgres.write(
+            _large_stream_table(n_rows),
+            postgres_settings=POSTGRES_SETTINGS,
+            table_name=table_name,
+            init_mode="default",
+        )
+        run()
+        postgres.cursor.execute(
+            f"SELECT count(*), count(DISTINCT k), sum(k), "
+            f"count(*) FILTER (WHERE name <> 'row-' || k), sum(diff) FROM {table_name}"
+        )
+        assert postgres.cursor.fetchone() == (
+            n_rows,
+            n_rows,
+            n_rows * (n_rows - 1) // 2,
+            0,
+            n_rows,
+        )
+
+
+def test_psql_write_streams_consecutive_batches_over_one_connection(postgres):
+    """Several consecutive batches, each larger than one network chunk, are
+    streamed one after another; the connection each one commits on is reused
+    by the next, and every row lands exactly once.
+    """
+    n_rows = 300_000
+    ddl = (
+        "CREATE TABLE {t} ("
+        "  k BIGINT NOT NULL, name TEXT NOT NULL,"
+        "  time BIGINT NOT NULL, diff SMALLINT NOT NULL)"
+    )
+    with postgres.temporary_table(ddl) as table_name:
+        pw.io.postgres.write(
+            _large_stream_table(n_rows),
+            postgres_settings=POSTGRES_SETTINGS,
+            table_name=table_name,
+            init_mode="default",
+            # About 2.3 MB of encoded rows per batch: six batches, each one
+            # streamed in several chunks.
+            max_batch_size=50_000,
+        )
+        run()
+        postgres.cursor.execute(
+            f"SELECT count(*), count(DISTINCT k), sum(k), "
+            f"count(*) FILTER (WHERE name <> 'row-' || k), sum(diff) FROM {table_name}"
+        )
+        assert postgres.cursor.fetchone() == (
+            n_rows,
+            n_rows,
+            n_rows * (n_rows - 1) // 2,
+            0,
+            n_rows,
+        )
+
+
+def test_psql_write_recovers_from_connection_lost_mid_stream(postgres):
+    """When the connection is lost while a batch is being streamed, the
+    writer reconnects and writes the batch again: no row is lost and none is
+    duplicated.
+    """
+    n_rows = 1_000_000
+    ddl = (
+        "CREATE TABLE {t} ("
+        "  k BIGINT NOT NULL, name TEXT NOT NULL,"
+        "  time BIGINT NOT NULL, diff SMALLINT NOT NULL)"
+    )
+    with postgres.temporary_table(ddl) as table_name:
+        terminated: list[int] = []
+        stop = threading.Event()
+
+        def terminate_first_copy() -> None:
+            # Terminate the writer's backend once its COPY has ingested rows,
+            # i.e. in the middle of the stream.
+            connection = psycopg2.connect(**POSTGRES_SETTINGS)
+            connection.autocommit = True
+            with connection.cursor() as cursor:
+                while not stop.is_set() and not terminated:
+                    cursor.execute(
+                        "SELECT pid FROM pg_stat_progress_copy "
+                        "WHERE relid = to_regclass(%s) AND tuples_processed > 0",
+                        (table_name,),
+                    )
+                    row = cursor.fetchone()
+                    if row is not None:
+                        cursor.execute("SELECT pg_terminate_backend(%s)", row)
+                        terminated.append(row[0])
+                    stop.wait(0.005)
+            connection.close()
+
+        killer = threading.Thread(target=terminate_first_copy, daemon=True)
+        killer.start()
+        pw.io.postgres.write(
+            _large_stream_table(n_rows),
+            postgres_settings=POSTGRES_SETTINGS,
+            table_name=table_name,
+            init_mode="default",
+        )
+        try:
+            run()
+        finally:
+            stop.set()
+            killer.join()
+        assert terminated, "the COPY finished before it could be interrupted"
+        postgres.cursor.execute(
+            f"SELECT count(*), count(DISTINCT k), sum(diff) FROM {table_name}"
+        )
+        assert postgres.cursor.fetchone() == (n_rows, n_rows, n_rows)
 
 
 def test_psql_write_datetime_naive_to_date_column(postgres):

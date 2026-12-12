@@ -4,10 +4,13 @@ use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io;
+use std::io::Write as _;
 use std::mem::take;
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::{BufMut, BytesMut};
 use native_tls::Error as NativeTlsError;
 use native_tls::{Certificate, TlsConnector};
 use ndarray::ArrayD;
@@ -17,9 +20,10 @@ use pg_walstream::{
     ReplicationSlotOptions, ReplicationStreamConfig, RetryConfig, RowData, StreamingMode,
 };
 use postgres::binary_copy::BinaryCopyInWriter;
-use postgres::types::ToSql;
 use postgres::types::Type as PgType;
+use postgres::types::{IsNull, ToSql};
 use postgres::Client as PsqlClient;
+use postgres::CopyInWriter;
 use postgres::NoTls;
 use postgres_native_tls::MakeTlsConnector;
 use tokio::runtime::Runtime as TokioRuntime;
@@ -213,6 +217,16 @@ pub enum PostgresError {
         schema: String,
         table: String,
         columns: Vec<String>,
+    },
+
+    #[error(
+        "cannot write a value of column \"{column}\" into table {table}: {}",
+        format_error_chain(.error.as_ref())
+    )]
+    ValueSerializationFailed {
+        table: String,
+        column: String,
+        error: Box<dyn std::error::Error + Send + Sync>,
     },
 }
 
@@ -421,6 +435,18 @@ fn is_transient_pg_write(err: &WriteError) -> bool {
 }
 
 pub struct PsqlWriter {
+    /// The `COPY` of the current stream-of-changes batch, once its first
+    /// encoded rows have been sent, so that Postgres ingests them while the
+    /// rest of the batch is still being encoded. It owns the connection
+    /// while it is open (`client` is `None` then) and gives it back when the
+    /// batch is committed.
+    open_copy: Option<OpenCopy>,
+    /// Bytes of `encoded` already sent through `open_copy`.
+    sent_bytes: usize,
+    /// Streaming failed for the current batch: the rest of it waits for
+    /// the flush, whose bounded retries take over, instead of reconnecting
+    /// once per chunk.
+    stream_failed: bool,
     /// `None` between a failed flush and the next reconnect. Held as
     /// `Option` so that the retry loop can drop a poisoned connection
     /// and reconnect on the next attempt without forcing an explicit
@@ -435,7 +461,14 @@ pub struct PsqlWriter {
     ssl_mode: SslMode,
     ssl_cert_path: Option<String>,
     max_batch_size: Option<usize>,
+    /// Rows waiting for the next flush, in the modes that need the rows
+    /// themselves at flush time (snapshot merge, legacy INSERT path).
     buffer: Vec<FormatterContext>,
+    /// Rows waiting for the next flush in stream-of-changes `COPY` mode,
+    /// already encoded as binary `COPY` tuples by `write`.
+    encoded: BytesMut,
+    /// Number of rows in `encoded`.
+    encoded_rows: usize,
     snapshot_mode: bool,
     table_name: String,
     query: SqlQueryTemplate,
@@ -466,6 +499,10 @@ struct CopyContext {
     /// OIDs for the columns streamed in stream-of-changes mode:
     /// value columns followed by `time` and `diff`.
     stream_types: Vec<PgType>,
+    /// Names of the `stream_types` columns, for error messages.
+    stream_column_names: Vec<String>,
+    /// `stream_types.len()`, as the field count of a binary `COPY` tuple.
+    stream_field_count: i16,
     /// OIDs for the value columns only (used by snapshot staging).
     value_types: Vec<PgType>,
     /// Primary-key column positions within `value_fields`, sorted — the
@@ -519,6 +556,15 @@ impl CopyContext {
         let stream_copy_sql = format!(
             "COPY {quoted_table} ({value_field_list},time,diff) FROM STDIN (FORMAT binary)"
         );
+        let stream_column_names: Vec<String> = value_fields
+            .iter()
+            .map(|f| f.name.clone())
+            .chain(["time".to_string(), "diff".to_string()])
+            .collect();
+        // A PostgreSQL table has at most 1600 columns, so the count of the
+        // streamed columns always fits the 16-bit field count of a tuple.
+        let stream_field_count = i16::try_from(stream_column_names.len())
+            .expect("a PostgreSQL table has at most 1600 columns");
 
         // Primary-key bookkeeping for the snapshot merge. The names are
         // already validated against `value_fields` upstream (Python
@@ -566,6 +612,8 @@ impl CopyContext {
             value_field_list,
             stream_copy_sql,
             stream_types,
+            stream_column_names,
+            stream_field_count,
             value_types,
             pk_indices,
             pk_cols,
@@ -1381,40 +1429,193 @@ fn copy_step_err(query: &str) -> impl Fn(postgres::Error) -> WriteError + '_ {
     }
 }
 
-/// Flush a stream-of-changes batch through binary `COPY`. The whole
-/// buffer is appended to the target table in a single `COPY` stream
-/// (value columns plus the `time`/`diff` metadata), inside one
-/// transaction. This replaces one parameterized `INSERT` round-trip per
-/// row with a single bulk transfer.
+/// Signature, flags and header-extension length that open a binary `COPY`
+/// stream (see "Binary Format" in the `PostgreSQL` documentation of `COPY`).
+const BINARY_COPY_HEADER: &[u8] = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0";
+/// The file trailer of a binary `COPY` stream: a tuple with field count -1.
+const BINARY_COPY_TRAILER: [u8; 2] = (-1_i16).to_be_bytes();
+/// Encoded rows are handed to the connection in pieces of this size, so
+/// that a large batch never becomes one oversized `CopyData` message.
+const COPY_SEND_CHUNK_SIZE: usize = 256 * 1024;
+
+/// Append one stream-of-changes row (value columns, then `time` and `diff`)
+/// to `out` as a binary `COPY` tuple. Values go through the same `ToSql`
+/// implementation as every other write path. On error `out` is left as it
+/// was before the call, so a failed row never leaves a partial tuple behind.
+fn encode_stream_row(
+    out: &mut BytesMut,
+    ctx: &CopyContext,
+    data: &FormatterContext,
+    table_name: &str,
+) -> Result<(), WriteError> {
+    debug_assert_eq!(data.values.len() + 2, ctx.stream_types.len());
+    let row_start = out.len();
+    let time = Value::Int(data.time.as_i64_saturating());
+    let diff = Value::Int(data.diff.try_into().unwrap());
+    out.put_i16(ctx.stream_field_count);
+    let values = data.values.iter().chain([&time, &diff]);
+    for (index, (value, pg_type)) in values.zip(&ctx.stream_types).enumerate() {
+        let length_at = out.len();
+        out.put_i32(0); // placeholder for the field length, patched below
+        let data_start = out.len();
+        let length = match value.to_sql(pg_type, out) {
+            Ok(IsNull::No) => i32::try_from(out.len() - data_start).map_err(|_| {
+                Box::<dyn std::error::Error + Send + Sync>::from(
+                    "the value exceeds the maximum size of a PostgreSQL field",
+                )
+            }),
+            Ok(IsNull::Yes) => {
+                out.truncate(data_start);
+                Ok(-1)
+            }
+            Err(error) => Err(error),
+        };
+        match length {
+            Ok(length) => out[length_at..data_start].copy_from_slice(&length.to_be_bytes()),
+            Err(error) => {
+                out.truncate(row_start);
+                return Err(PostgresError::ValueSerializationFailed {
+                    table: table_name.to_string(),
+                    column: ctx.stream_column_names[index].clone(),
+                    error,
+                }
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Map an I/O error of a `COPY` stream to a `WriteError`. The `COPY`
+/// writer wraps connection errors into `io::Error`; unwrapping them back
+/// into `postgres::Error` keeps the transient-error detection of the flush
+/// retry loop working for them.
+fn copy_io_err(query: &str) -> impl Fn(io::Error) -> WriteError + '_ {
+    move |error| match error.downcast::<postgres::Error>() {
+        Ok(error) => copy_step_err(query)(error),
+        Err(error) => PostgresError::Io(error).into(),
+    }
+}
+
+/// A binary `COPY` into the target that stays open between calls, in its
+/// own transaction, so that a batch can be sent while it is still being
+/// encoded. It owns its connection: `finish` commits and gives it back;
+/// dropping it instead aborts the `COPY` and closes the connection.
+struct OpenCopy {
+    /// Borrows `*client`; `Drop` and `finish` drop it before the
+    /// connection.
+    sink: Option<CopyInWriter<'static>>,
+    /// The connection, leaked from a `Box` in `start`. `finish` takes it
+    /// back; otherwise `Drop` frees it.
+    client: Option<NonNull<PsqlClient>>,
+    copy_sql: String,
+}
+
+// SAFETY: `OpenCopy` exclusively owns the connection behind `client` (moved
+// in by `start`), and `PsqlClient` and `CopyInWriter` are both `Send`.
+unsafe impl Send for OpenCopy {}
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<PsqlClient>();
+    assert_send::<CopyInWriter<'static>>();
+};
+
+impl OpenCopy {
+    fn start(client: PsqlClient, copy_sql: &str) -> Result<Self, WriteError> {
+        let client_ptr = NonNull::from(Box::leak(Box::new(client)));
+        // From here on dropping `open_copy` frees the connection.
+        let mut open_copy = Self {
+            sink: None,
+            client: Some(client_ptr),
+            copy_sql: copy_sql.to_string(),
+        };
+        // SAFETY: the connection lives on the heap until `finish` or `Drop`
+        // and is reached only through this pointer; the `COPY` writer that
+        // borrows it is always dropped first (`Drop`, `finish`).
+        let client: &'static mut PsqlClient = unsafe { &mut *client_ptr.as_ptr() };
+        client
+            .batch_execute("BEGIN")
+            .map_err(copy_step_err("BEGIN"))?;
+        let mut sink = client.copy_in(copy_sql).map_err(copy_step_err(copy_sql))?;
+        sink.write_all(BINARY_COPY_HEADER)
+            .map_err(copy_io_err(copy_sql))?;
+        open_copy.sink = Some(sink);
+        Ok(open_copy)
+    }
+
+    /// Sends encoded rows. They reach the server now rather than at the
+    /// end of the batch, so that it ingests them while more are encoded.
+    fn send(&mut self, rows: &[u8]) -> Result<(), WriteError> {
+        let sink = self.sink.as_mut().expect("the COPY is open until finish");
+        for chunk in rows.chunks(COPY_SEND_CHUNK_SIZE) {
+            sink.write_all(chunk)
+                .and_then(|()| sink.flush())
+                .map_err(copy_io_err(&self.copy_sql))?;
+        }
+        Ok(())
+    }
+
+    /// Sends the remaining rows, completes the `COPY`, commits, and gives
+    /// the connection back.
+    fn finish(mut self, rows: &[u8]) -> Result<PsqlClient, WriteError> {
+        self.send(rows)?;
+        let mut sink = self.sink.take().expect("the COPY is open until finish");
+        sink.write_all(&BINARY_COPY_TRAILER)
+            .map_err(copy_io_err(&self.copy_sql))?;
+        sink.finish().map_err(copy_step_err(&self.copy_sql))?;
+        let client_ptr = self
+            .client
+            .take()
+            .expect("the connection is owned until finish");
+        // SAFETY: allocated by `Box` in `start`; the `COPY` writer that
+        // borrowed it is gone, and taking the pointer out of `self` makes
+        // this the only owner, so `Drop` will not free it again.
+        let mut client = *unsafe { Box::from_raw(client_ptr.as_ptr()) };
+        client
+            .batch_execute("COMMIT")
+            .map_err(copy_step_err("COMMIT"))?;
+        Ok(client)
+    }
+}
+
+impl Drop for OpenCopy {
+    fn drop(&mut self) {
+        // The writer borrows the connection: drop it (aborting the `COPY`)
+        // before the connection.
+        drop(self.sink.take());
+        if let Some(client_ptr) = self.client.take() {
+            // SAFETY: allocated by `Box` in `start`; nothing borrows it
+            // anymore, and `finish` has not taken it.
+            drop(unsafe { Box::from_raw(client_ptr.as_ptr()) });
+        }
+    }
+}
+
+/// Flush a stream-of-changes batch through binary `COPY`. The rows were
+/// encoded into the binary `COPY` tuple format as they arrived
+/// (`encode_stream_row`); here they are appended to the target table in a
+/// single `COPY` stream inside one transaction.
 fn copy_flush_stream(
     client: &mut PsqlClient,
     ctx: &CopyContext,
-    buffer: &[FormatterContext],
+    encoded_rows: &[u8],
 ) -> Result<(), WriteError> {
-    let mut transaction = client.transaction()?;
+    let mut transaction = client.transaction().map_err(copy_step_err("BEGIN"))?;
     {
         let copy_sql = &ctx.stream_copy_sql;
-        let sink = transaction
+        let mut sink = transaction
             .copy_in(copy_sql)
             .map_err(copy_step_err(copy_sql))?;
-        let mut writer = BinaryCopyInWriter::new(sink, &ctx.stream_types);
-        for data in buffer {
-            // `time`/`diff` are serialized through the same `Value`
-            // `ToSql` impl as the row payload, adapting to whatever
-            // width the destination columns declare.
-            let diff = Value::Int(data.diff.try_into().unwrap());
-            let time = Value::Int(data.time.as_i64_saturating());
-            let mut row: Vec<&(dyn ToSql + Sync)> = Vec::with_capacity(data.values.len() + 2);
-            for v in &data.values {
-                row.push(v as &(dyn ToSql + Sync));
-            }
-            row.push(&time);
-            row.push(&diff);
-            writer.write(&row).map_err(copy_step_err(copy_sql))?;
+        sink.write_all(BINARY_COPY_HEADER)
+            .map_err(copy_io_err(copy_sql))?;
+        for chunk in encoded_rows.chunks(COPY_SEND_CHUNK_SIZE) {
+            sink.write_all(chunk).map_err(copy_io_err(copy_sql))?;
         }
-        writer.finish().map_err(copy_step_err(copy_sql))?;
+        sink.write_all(&BINARY_COPY_TRAILER)
+            .map_err(copy_io_err(copy_sql))?;
+        sink.finish().map_err(copy_step_err(copy_sql))?;
     }
-    transaction.commit()?;
+    transaction.commit().map_err(copy_step_err("COMMIT"))?;
     Ok(())
 }
 
@@ -1539,7 +1740,20 @@ fn copy_flush_snapshot(
 
 impl Writer for PsqlWriter {
     fn write(&mut self, data: &FormatterContext) -> Result<(), WriteError> {
-        self.buffer.push(data.clone());
+        match self.copy_ctx.as_ref() {
+            // Stream-of-changes rows are encoded right away: the flush then
+            // only streams bytes, and no copy of the row is kept.
+            Some(ctx) if !self.snapshot_mode => {
+                encode_stream_row(&mut self.encoded, ctx, data, &self.table_name)?;
+                self.encoded_rows += 1;
+                if !self.stream_failed
+                    && self.encoded.len() - self.sent_bytes >= COPY_SEND_CHUNK_SIZE
+                {
+                    self.stream_encoded();
+                }
+            }
+            _ => self.buffer.push(data.clone()),
+        }
         if let Some(max_batch_size) = self.max_batch_size {
             // Defensive ``>=`` rather than ``==``: an upstream caller
             // that passes ``max_batch_size = 0`` (or any value smaller
@@ -1549,7 +1763,7 @@ impl Writer for PsqlWriter {
             // up-front, so this branch only fires for a buffer that
             // happens to overshoot the configured size by a single
             // ``write`` — the loop guarantees a flush in that case.
-            if self.buffer.len() >= max_batch_size {
+            if self.pending_rows() >= max_batch_size {
                 self.flush(true)?;
             }
         }
@@ -1557,7 +1771,7 @@ impl Writer for PsqlWriter {
     }
 
     fn flush(&mut self, _forced: bool) -> Result<(), WriteError> {
-        if self.buffer.is_empty() {
+        if self.pending_rows() == 0 {
             return Ok(());
         }
         execute_with_retries_if(
@@ -1578,6 +1792,53 @@ impl Writer for PsqlWriter {
 }
 
 impl PsqlWriter {
+    /// Sends the encoded rows not sent yet into the batch's `COPY`,
+    /// starting it first if needed. A failure abandons the `COPY` and its
+    /// connection without losing rows: they all stay in `encoded`, and the
+    /// flush writes the whole batch again through its retry loop.
+    fn stream_encoded(&mut self) {
+        if let Err(error) = self.try_stream_encoded() {
+            let rejected_by_server = matches!(
+                &error,
+                WriteError::Postgres(
+                    PostgresError::Postgres(e) | PostgresError::PsqlQueryFailed { error: e, .. }
+                ) if e.as_db_error().is_some() && !is_transient_pg_error(e)
+            );
+            if !rejected_by_server {
+                warn!(
+                    "Failed to stream rows into {}, the batch will be written again: {error}",
+                    self.table_name
+                );
+            }
+            self.open_copy = None;
+            self.sent_bytes = 0;
+            self.stream_failed = true;
+        }
+    }
+
+    fn try_stream_encoded(&mut self) -> Result<(), WriteError> {
+        if self.open_copy.is_none() {
+            let client = match self.client.take() {
+                Some(client) => client,
+                None => self.reconnect()?,
+            };
+            let ctx = self
+                .copy_ctx
+                .as_ref()
+                .expect("rows are encoded only with a COPY context");
+            self.open_copy = Some(OpenCopy::start(client, &ctx.stream_copy_sql)?);
+            self.sent_bytes = 0;
+        }
+        let open_copy = self.open_copy.as_mut().expect("started above");
+        open_copy.send(&self.encoded[self.sent_bytes..])?;
+        self.sent_bytes = self.encoded.len();
+        Ok(())
+    }
+
+    fn pending_rows(&self) -> usize {
+        self.buffer.len() + self.encoded_rows
+    }
+
     /// Rebuild a fresh `PsqlClient` from the stored connection
     /// parameters. Called from `flush_impl` between retry attempts
     /// when the previous client was dropped because it observed a
@@ -1590,15 +1851,28 @@ impl PsqlWriter {
         )
     }
 
-    /// Inner flush body. Returns the buffer to `self.buffer` on
-    /// failure so that the surrounding retry loop can re-attempt with
-    /// the same rows, and drops `self.client` on failure so the next
-    /// attempt reconnects from scratch rather than reusing a poisoned
-    /// session. `Vec::drain(..)` cannot be used here — its iterator
+    /// Inner flush body. Returns the pending rows (`self.buffer`, or
+    /// the encoded `self.encoded`) on failure so that the surrounding
+    /// retry loop can re-attempt with the same rows, and drops
+    /// `self.client` on failure so the next attempt reconnects from
+    /// scratch rather than reusing a poisoned session. `Vec::drain(..)` cannot be used here — its iterator
     /// clears the remaining buffer on drop, which would silently drop
     /// rows on a retriable mid-flush failure.
     fn flush_impl(&mut self) -> Result<(), WriteError> {
+        self.stream_failed = false;
+        if let Some(open_copy) = self.open_copy.take() {
+            let sent_bytes = take(&mut self.sent_bytes);
+            // On failure the connection is gone with the `COPY`, and the rows
+            // stay in `encoded`: the retry writes them all again over a new
+            // connection.
+            self.client = Some(open_copy.finish(&self.encoded[sent_bytes..])?);
+            self.encoded.clear();
+            self.encoded_rows = 0;
+            return Ok(());
+        }
         let buffer = take(&mut self.buffer);
+        let encoded = take(&mut self.encoded);
+        let encoded_rows = take(&mut self.encoded_rows);
 
         // Reconnect lazily — if a previous flush succeeded `client` is
         // still populated and we reuse it; if a previous flush failed
@@ -1608,6 +1882,8 @@ impl PsqlWriter {
                 Ok(client) => self.client = Some(client),
                 Err(e) => {
                     self.buffer = buffer;
+                    self.encoded = encoded;
+                    self.encoded_rows = encoded_rows;
                     return Err(e.into());
                 }
             }
@@ -1627,7 +1903,7 @@ impl PsqlWriter {
             if self.snapshot_mode {
                 copy_flush_snapshot(client, ctx, &buffer)
             } else {
-                copy_flush_stream(client, ctx, &buffer)
+                copy_flush_stream(client, ctx, &encoded)
             }
         } else {
             // Fallback for deprecated legacy snapshot mode only.
@@ -1678,8 +1954,15 @@ impl PsqlWriter {
             // rows.
             self.client = None;
             self.buffer = buffer;
+            self.encoded = encoded;
+            self.encoded_rows = encoded_rows;
             return Err(e);
         }
+
+        // Keep the allocation for the next batch.
+        let mut encoded = encoded;
+        encoded.clear();
+        self.encoded = encoded;
 
         Ok(())
     }
@@ -1880,6 +2163,9 @@ impl PsqlWriter {
             ssl_cert_path,
         } = connection_config;
         let writer = PsqlWriter {
+            open_copy: None,
+            sent_bytes: 0,
+            stream_failed: false,
             client: Some(client),
             connection_string,
             ssl_mode,
@@ -1887,6 +2173,8 @@ impl PsqlWriter {
             max_batch_size,
             query,
             buffer: Vec::new(),
+            encoded: BytesMut::new(),
+            encoded_rows: 0,
             snapshot_mode,
             table_name: table_name.clone(),
             legacy_mode,
