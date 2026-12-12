@@ -204,11 +204,25 @@ class GraphRunner:
 
         with otel, otel.tracer.start_as_current_span("graph_runner.run"):
             trace_context, trace_parent = telemetry.get_current_context()
+            monitoring_level = self.monitoring_level.to_internal()
+
+            # Output/input progress remains monitored separately. Intermediate
+            # streams need probes only for a consumer of per-operator metrics.
+            intermediate_probes_required = (
+                (
+                    monitoring_level == api.MonitoringLevel.ALL
+                    and pathway_config.process_id == "0"
+                )
+                or self.with_http_server
+                or bool(otel.config.metrics_servers)
+                or otel.config.detailed_metrics_dir is not None
+            )
 
             context = ScopeContext(
                 nodes=StableSet(nodes),
                 runtime_typechecking=self.runtime_typechecking,
                 run_all=run_all,
+                intermediate_probes_required=intermediate_probes_required,
             )
 
             storage_graph = OperatorStorageGraph.from_scope_context(
@@ -243,7 +257,6 @@ class GraphRunner:
                 for operator in context.nodes
                 if isinstance(operator, ContextualizedIntermediateOperator)
             ]
-            monitoring_level = self.monitoring_level.to_internal()
 
             def run_with_event_loop(event_loop: asyncio.AbstractEventLoop):
                 with (

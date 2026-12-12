@@ -19,6 +19,7 @@ class ScopeContext:
     subscopes: dict[operator.Operator, ScopeContext] = field(default_factory=dict)
     runtime_typechecking: bool = False
     inside_iterate: bool = False
+    intermediate_probes_required: bool = True
 
     def iterate_subscope(
         self, operator: operator.IterateOperator, graph_builder: GraphRunner

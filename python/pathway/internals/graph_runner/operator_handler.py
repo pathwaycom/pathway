@@ -230,7 +230,8 @@ class ContextualizedIntermediateOperatorHandler(
 
             engine_table = evaluator.run(output_storage)
             self.state.set_table(output_storage, engine_table)
-            self.scope.probe_table(engine_table, self.operator_id)
+            if self.scope_context.intermediate_probes_required:
+                self.scope.probe_table(engine_table, self.operator_id)
             evaluator.flatten_table_storage_if_needed(output_storage)
 
 

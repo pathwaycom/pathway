@@ -284,7 +284,12 @@ where
     d.deserialize_str(JsonVisitor)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+// `Derivative` supplies `Ord`; the derived `PartialOrd` keeps the same ordering.
+// `feature_allow_slow_enum` is only the opt-in `Derivative` requires for enums;
+// it does not change the generated code, which measured no slower than `derive(Ord)`.
+#[allow(clippy::derive_ord_xor_partial_ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Hash, Serialize, Deserialize, Derivative)]
+#[derivative(Ord = "feature_allow_slow_enum")]
 pub enum Value {
     None,
     Bool(bool),
@@ -293,7 +298,7 @@ pub enum Value {
     Pointer(Key),
     String(ArcStr),
     Bytes(Arc<[u8]>),
-    Tuple(Arc<[Self]>),
+    Tuple(#[derivative(Ord(compare_with = "compare_tuple"))] Arc<[Self]>),
     IntArray(Handle<ArrayD<i64>>),
     FloatArray(Handle<ArrayD<f64>>),
     DateTimeNaive(DateTimeNaive),
@@ -307,6 +312,41 @@ pub enum Value {
     Error,
     PyObjectWrapper(Handle<PyObjectWrapper>),
     Pending,
+}
+
+#[inline]
+fn compare_tuple(left: &Arc<[Value]>, right: &Arc<[Value]>) -> std::cmp::Ordering {
+    compare_tuple_slices(left.as_ref(), right.as_ref())
+}
+
+#[inline]
+fn compare_tuple_slices(left: &[Value], right: &[Value]) -> std::cmp::Ordering {
+    // Fat-pointer equality checks both the allocation address and slice length.
+    if std::ptr::eq(left, right) {
+        std::cmp::Ordering::Equal
+    } else {
+        left.cmp(right)
+    }
+}
+
+#[cfg(test)]
+mod tuple_order_tests {
+    use super::{compare_tuple_slices, Value};
+    use std::cmp::Ordering;
+
+    #[test]
+    fn same_address_with_different_lengths_is_not_equal() {
+        let values = [Value::Int(1), Value::Int(2)];
+        let full = &values[..];
+        let prefix = &values[..1];
+        let empty = &values[..0];
+        assert_eq!(full.as_ptr(), prefix.as_ptr());
+        assert_eq!(full.as_ptr(), empty.as_ptr());
+        assert_eq!(compare_tuple_slices(full, prefix), Ordering::Greater);
+        assert_eq!(compare_tuple_slices(prefix, full), Ordering::Less);
+        assert_eq!(compare_tuple_slices(full, empty), Ordering::Greater);
+        assert_eq!(compare_tuple_slices(full, full), Ordering::Equal);
+    }
 }
 
 const _: () = assert!(align_of::<Value>() == 8);
