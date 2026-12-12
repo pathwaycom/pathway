@@ -59,10 +59,17 @@ jobs:
       - name: Install native build dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install cmake libmagic libpq llvm openssl@3 pkg-config protobuf
-          LIBPQ_PREFIX=$(brew --prefix libpq)
-          LLVM_PREFIX=$(brew --prefix llvm)
-          OPENSSL_PREFIX=$(brew --prefix openssl@3)
+          # Use LLVM 18, libpq, OpenSSL 3, CMake and pkg-config preinstalled on the
+          # macos-15-intel runner image instead of installing them with Homebrew:
+          # Homebrew has no Intel bottles for current LLVM and builds it from source,
+          # which exceeds the job timeout. protoc is not needed because the pulsar
+          # crate builds protobuf from vendored source (feature `protobuf-src`).
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1
+          export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          LIBPQ_PREFIX=$(brew --prefix --installed libpq)
+          LLVM_PREFIX=$(brew --prefix --installed llvm@18)
+          OPENSSL_PREFIX=$(brew --prefix --installed openssl@3)
+          brew install libmagic
           {
             echo "LIBCLANG_PATH=$LLVM_PREFIX/lib"
             echo "PG_CONFIG_X86_64_APPLE_DARWIN=$LIBPQ_PREFIX/bin/pg_config"
@@ -150,7 +157,11 @@ jobs:
 
       - name: Install runtime dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install libmagic libpq
+        run: |
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1
+          export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          brew --prefix --installed libpq
+          brew install libmagic
 
       - uses: astral-sh/setup-uv@v7
         with:
