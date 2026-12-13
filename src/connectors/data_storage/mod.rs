@@ -25,6 +25,7 @@ pub mod rabbitmq;
 pub mod scanner;
 pub mod sharding;
 pub mod sqlite;
+pub mod stop_signal;
 pub mod vectors;
 pub mod weaviate;
 
@@ -114,6 +115,7 @@ pub use self::pulsar::{
 };
 pub use self::rabbitmq::{RabbitmqError, RabbitmqReader, RabbitmqWriter};
 pub use self::sqlite::{SqliteError, SqliteReader, SqliteWriter};
+pub use self::stop_signal::StopSignal;
 pub use self::weaviate::{WeaviateError, WeaviateWriter};
 
 #[derive(Clone, Debug, Eq, PartialEq, Copy)]
@@ -796,19 +798,25 @@ pub trait Reader {
     /// data — e.g. Kafka must keep polling, or the broker evicts the consumer
     /// from its group and re-delivers messages after the rejoin.
     fn keep_alive(&mut self) {}
-}
 
-/// Makes a reader stop: its pending and future `read()` calls return promptly.
-pub type ReaderInterrupter = Box<dyn FnOnce() + Send>;
+    /// The signal that stops this reader, for a reader that can wait for new
+    /// data without sending anything (see [`ReaderBuilder::stop_signal`]).
+    fn stop_signal(&self) -> Option<StopSignal> {
+        None
+    }
+}
 
 pub trait ReaderBuilder: Send + 'static {
     fn build(self: Box<Self>) -> Result<Box<dyn Reader>, ReadError>;
 
-    /// Readers whose thread calls into Python return an interrupter. When the
-    /// computation is aborted, the engine invokes it and joins the reader
-    /// thread before returning to Python: a thread still using the interpreter
-    /// while it finalizes aborts the whole process.
-    fn interrupter(&self) -> Option<ReaderInterrupter> {
+    /// Readers that can wait for new data without sending anything return the
+    /// signal that stops them: once stopped, their waits end and `read()`
+    /// returns `ReadResult::Finished`. When the computation is aborted, the
+    /// engine stops the signal and waits for the reader thread before
+    /// returning to Python, so that the reader doesn't keep its connections
+    /// open after the run, and a reader calling into Python doesn't outlive
+    /// the interpreter.
+    fn stop_signal(&self) -> Option<StopSignal> {
         None
     }
 
@@ -827,6 +835,10 @@ where
 {
     fn build(self: Box<Self>) -> Result<Box<dyn Reader>, ReadError> {
         Ok(self)
+    }
+
+    fn stop_signal(&self) -> Option<StopSignal> {
+        Reader::stop_signal(self)
     }
 
     fn storage_type(&self) -> StorageType {

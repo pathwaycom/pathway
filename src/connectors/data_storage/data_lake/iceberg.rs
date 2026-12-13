@@ -43,7 +43,7 @@ use crate::connectors::data_format::{
 };
 use crate::connectors::data_storage::data_lake::buffering::PayloadType;
 use crate::connectors::data_storage::data_lake::MetadataPerColumn;
-use crate::connectors::data_storage::{CommitPossibility, ConnectorMode};
+use crate::connectors::data_storage::{CommitPossibility, ConnectorMode, StopSignal};
 use crate::connectors::metadata::IcebergMetadata;
 use crate::connectors::{
     DataEventType, OffsetKey, OffsetValue, ReadError, ReadResult, Reader, ReaderContext,
@@ -1056,6 +1056,7 @@ pub struct IcebergReader {
     current_snapshot_id: Option<IcebergSnapshotId>,
     diff_queue: VecDeque<ReadResult>,
     is_initialized: bool,
+    stop: StopSignal,
 }
 
 const ICEBERG_SLEEP_BETWEEN_SNAPSHOT_CHECKS: Duration = Duration::from_millis(100);
@@ -1190,10 +1191,13 @@ impl IcebergReader {
             current_snapshot_id: None,
             diff_queue: VecDeque::new(),
             is_initialized: false,
+            stop: StopSignal::new(),
         })
     }
 
+    /// Returns with an empty queue if the reader is stopped while waiting.
     fn wait_for_snapshot_update(&mut self, should_block: bool) -> Result<(), ReadError> {
+        let stop = self.stop.clone();
         self.runtime.block_on(async {
             while self.diff_queue.is_empty() {
                 // Catalog calls go over the network for every poll. A
@@ -1220,7 +1224,13 @@ impl IcebergReader {
                     // (single-threaded, currently private) tokio runtime for
                     // the full poll interval, which would silently stall any
                     // co-tenant task if the runtime were ever shared.
-                    tokio::time::sleep(ICEBERG_SLEEP_BETWEEN_SNAPSHOT_CHECKS).await;
+                    if stop
+                        .until_stopped(tokio::time::sleep(ICEBERG_SLEEP_BETWEEN_SNAPSHOT_CHECKS))
+                        .await
+                        .is_none()
+                    {
+                        return Ok(());
+                    }
                     continue;
                 }
 
@@ -1358,6 +1368,10 @@ impl IcebergReader {
 }
 
 impl Reader for IcebergReader {
+    fn stop_signal(&self) -> Option<StopSignal> {
+        Some(self.stop.clone())
+    }
+
     fn read(&mut self) -> Result<ReadResult, ReadError> {
         loop {
             if let Some(result) = self.diff_queue.pop_front() {
@@ -1367,7 +1381,7 @@ impl Reader for IcebergReader {
             if should_block || !self.is_initialized {
                 self.is_initialized = true;
                 self.wait_for_snapshot_update(should_block)?;
-                if !should_block && self.diff_queue.is_empty() {
+                if self.diff_queue.is_empty() && (!should_block || self.stop.is_stopped()) {
                     return Ok(ReadResult::Finished);
                 }
             } else {

@@ -20,7 +20,7 @@ use rabbitmq_stream_client::{Consumer as RmqConsumer, Environment, Producer as R
 use tokio::runtime::Runtime as TokioRuntime;
 
 use crate::connectors::data_format::{FormatterContext, PathwayHeadersCache};
-use crate::connectors::data_storage::MessageQueueTopic;
+use crate::connectors::data_storage::{MessageQueueTopic, StopSignal};
 use crate::connectors::metadata::RabbitmqMetadata;
 use crate::connectors::offset::RabbitmqStreamType;
 use crate::connectors::socket_guard::{SilenceProfile, TCP_CONNECT_TIMEOUT};
@@ -433,9 +433,14 @@ pub struct RabbitmqReader {
     initial_offset: OffsetSpecification,
     with_metadata: bool,
     deferred_read_result: Option<ReadResult>,
+    stop: StopSignal,
 }
 
 impl Reader for RabbitmqReader {
+    fn stop_signal(&self) -> Option<StopSignal> {
+        Some(self.stop.clone())
+    }
+
     fn read(&mut self) -> Result<ReadResult, ReadError> {
         // Return deferred result from previous call (metadata pattern)
         if let Some(deferred) = self.deferred_read_result.take() {
@@ -456,7 +461,13 @@ impl Reader for RabbitmqReader {
         }
 
         let delivery = loop {
-            match self.runtime.block_on(async { self.consumer.next().await }) {
+            let Some(next_delivery) = self
+                .runtime
+                .block_on(self.stop.until_stopped(self.consumer.next()))
+            else {
+                return Ok(ReadResult::Finished);
+            };
+            match next_delivery {
                 // The consumer's stream ends only when its connection was
                 // closed: by the broker going away, or by the client's own
                 // heartbeat guard declaring the flow dead (see
@@ -603,6 +614,7 @@ impl RabbitmqReader {
             initial_offset,
             with_metadata,
             deferred_read_result: None,
+            stop: StopSignal::new(),
         }
     }
 

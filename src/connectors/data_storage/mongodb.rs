@@ -19,7 +19,7 @@ use mongodb::{
 use crate::connectors::data_format::bson::serialize_value_to_bson;
 use crate::connectors::data_format::FormatterContext;
 use crate::connectors::data_storage::{
-    CommitPossibility, ConnectorMode, DataEventType, ReaderContext,
+    CommitPossibility, ConnectorMode, DataEventType, ReaderContext, StopSignal,
 };
 use crate::connectors::metadata::MongoDbMetadata;
 use crate::connectors::offset::{OffsetKey, OffsetValue};
@@ -353,6 +353,7 @@ pub struct MongoReader {
     /// Persisted oplog position from a previous run. When set, `initialize()`
     /// skips the full collection dump and resumes the change stream directly.
     saved_resume_token: Option<Vec<u8>>,
+    stop: StopSignal,
 }
 
 impl MongoReader {
@@ -376,6 +377,7 @@ impl MongoReader {
             change_stream: None,
             is_initialized: false,
             saved_resume_token: None,
+            stop: StopSignal::new(),
         })
     }
 
@@ -642,6 +644,10 @@ impl MongoReader {
 }
 
 impl Reader for MongoReader {
+    fn stop_signal(&self) -> Option<StopSignal> {
+        Some(self.stop.clone())
+    }
+
     fn read(&mut self) -> Result<ReadResult, ReadError> {
         while self.snapshot.is_empty() {
             match self.change_stream.as_mut() {
@@ -651,8 +657,10 @@ impl Reader for MongoReader {
                     }
                     self.initialize()?;
                 }
-                Some(change_stream) => match change_stream.next() {
-                    Some(Ok(event)) => {
+                // `next_if_any` waits at most the stream's `max_await_time`,
+                // unlike `next`, so a stopped reader notices it soon.
+                Some(change_stream) => match change_stream.next_if_any() {
+                    Ok(Some(event)) => {
                         let token_bytes = Self::token_bytes(
                             &change_stream
                                 .resume_token()
@@ -669,10 +677,14 @@ impl Reader for MongoReader {
                                 .push(ReadResult::Data(entry.into_context(), offset.clone()));
                         }
                     }
-                    Some(Err(e)) => {
+                    Err(e) => {
                         return Err(ReadError::MongoDb(classify_mongo_error(e)));
                     }
-                    None => {}
+                    Ok(None) => {
+                        if self.stop.is_stopped() {
+                            return Ok(ReadResult::Finished);
+                        }
+                    }
                 },
             }
         }

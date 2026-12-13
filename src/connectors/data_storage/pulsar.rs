@@ -26,7 +26,7 @@ use tokio::task::JoinHandle;
 
 use crate::connectors::data_format::avro::AvroSchemaProvider;
 use crate::connectors::data_format::{FormatterContext, PathwayHeadersCache};
-use crate::connectors::data_storage::MessageQueueTopic;
+use crate::connectors::data_storage::{MessageQueueTopic, StopSignal};
 use crate::connectors::metadata::PulsarMetadata;
 use crate::connectors::offset::{PulsarOffsetKey, PulsarOffsetValue};
 use crate::connectors::{
@@ -569,6 +569,7 @@ pub struct PulsarReader {
     // When a terminal-class error of the subscription mode first surfaced;
     // it turns terminal once the commit grace has elapsed.
     terminal_error_first_surfaced: Option<Instant>,
+    stop: StopSignal,
     mode: PulsarReaderMode,
 }
 
@@ -600,6 +601,7 @@ impl PulsarReader {
             fatal_data_error_seen: false,
             deferred_fatal_error: None,
             terminal_error_first_surfaced: None,
+            stop: StopSignal::new(),
             mode: PulsarReaderMode::Subscription {
                 consumer: Some(Box::new(consumer)),
                 spec: Box::new(spec),
@@ -636,6 +638,7 @@ impl PulsarReader {
             fatal_data_error_seen: false,
             deferred_fatal_error: None,
             terminal_error_first_surfaced: None,
+            stop: StopSignal::new(),
             mode: PulsarReaderMode::PartitionReaders {
                 partitions,
                 static_mode,
@@ -669,6 +672,7 @@ impl PulsarReader {
             fatal_data_error_seen: false,
             deferred_fatal_error: None,
             terminal_error_first_surfaced: None,
+            stop: StopSignal::new(),
             mode: PulsarReaderMode::Idle,
         }
     }
@@ -980,6 +984,7 @@ impl PulsarReader {
             return Ok(Some(ReadResult::Finished));
         }
         let mut chunk = Vec::new();
+        let stop = self.stop.clone();
         // The wait is bounded while the partition count is watched, so an
         // expansion is reported even when the partitions this reader owns
         // stay silent. `recv_many` is cancel-safe: a timed-out wait has
@@ -990,20 +995,26 @@ impl PulsarReader {
             let waited = self.runtime.block_on(async {
                 tokio::time::timeout(
                     PARTITION_COUNT_CHECK_INTERVAL,
-                    pump.receiver.recv_many(&mut chunk, MAX_READ_BATCH_SIZE),
+                    stop.until_stopped(pump.receiver.recv_many(&mut chunk, MAX_READ_BATCH_SIZE)),
                 )
                 .await
             });
             match waited {
-                Ok(received) => received,
+                Ok(Some(received)) => received,
+                Ok(None) => return Ok(Some(ReadResult::Finished)),
                 Err(_elapsed) => {
                     self.check_partition_count()?;
                     return Ok(None);
                 }
             }
         } else {
-            self.runtime
-                .block_on(pump.receiver.recv_many(&mut chunk, MAX_READ_BATCH_SIZE))
+            let waited = self.runtime.block_on(
+                stop.until_stopped(pump.receiver.recv_many(&mut chunk, MAX_READ_BATCH_SIZE)),
+            );
+            let Some(received) = waited else {
+                return Ok(Some(ReadResult::Finished));
+            };
+            received
         };
         if received == 0 {
             // Unreachable while the respawn sender is held; kept as a
@@ -1201,6 +1212,7 @@ impl PulsarReader {
         let base_topic = self.base_topic.to_string();
         let min_publish_timestamp_ms = self.min_publish_timestamp_ms;
         let with_metadata = self.with_metadata;
+        let stop = self.stop.clone();
         let mut deferred: Option<PulsarError> = None;
         let preload_message = |message: pulsar::consumer::Message<Vec<u8>>| -> PreloadedMessage {
             let mut proto_metadata = message.payload.metadata;
@@ -1224,13 +1236,18 @@ impl PulsarReader {
         // reporting `Finished` instead would let a streaming pipeline
         // silently "complete" and ignore everything published afterwards.
         let stream_alive = self.runtime.block_on(async {
-            let first_message = if watching {
-                match tokio::time::timeout(PARTITION_COUNT_CHECK_INTERVAL, consumer.next()).await {
-                    Ok(message) => message,
-                    Err(_elapsed) => return Ok(true),
-                }
+            // Only the wait for the first message is cut short by a stop:
+            // nothing is acknowledged yet, and nothing gets preloaded.
+            let wait = stop.until_stopped(consumer.next());
+            let waited = if watching {
+                let timeout = tokio::time::timeout(PARTITION_COUNT_CHECK_INTERVAL, wait);
+                timeout.await.ok().flatten()
             } else {
-                consumer.next().await
+                wait.await
+            };
+            // `None`: the reader is stopped, or the bounded wait timed out.
+            let Some(first_message) = waited else {
+                return Ok(true);
             };
             let Some(first_message) = first_message else {
                 return Ok(false);
@@ -1301,6 +1318,9 @@ impl PulsarReader {
                 unreachable!("checked by the caller");
             };
             let Some(message) = preloaded.pop_front() else {
+                if self.stop.is_stopped() {
+                    return Ok(ReadResult::Finished);
+                }
                 self.check_partition_count()?;
                 self.refill_subscription_preloaded()?;
                 continue;
@@ -1630,6 +1650,10 @@ async fn pump_partition_inner(
 }
 
 impl Reader for PulsarReader {
+    fn stop_signal(&self) -> Option<StopSignal> {
+        Some(self.stop.clone())
+    }
+
     fn read(&mut self) -> Result<ReadResult, ReadError> {
         if let Some(deferred_read_result) = self.deferred_read_result.take() {
             return Ok(deferred_read_result);

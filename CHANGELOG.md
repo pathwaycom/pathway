@@ -13,6 +13,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ### Fixed
 - `pw.io.postgres.write` and `pw.io.postgres.read` no longer drop their connection with `Connection timed out (os error 110)` when PostgreSQL takes more than 0.3 seconds to accept data, for example during a large `COPY`: since 0.34.0 the default `tcp_user_timeout` of 5 minutes, or a value set in `postgres_settings`, was applied a thousand times shorter.
 - A pipeline reading from `pw.io.python.read` no longer crashes with `Fatal Python error` when it is stopped by SIGTERM, Ctrl+C or an error: `pw.run` now returns only after the connector has stopped using the interpreter.
+- When a run fails or is interrupted, the streaming readers waiting for new data now stop before `pw.run` returns, instead of staying alive in the process with their connections and subscriptions open until new data arrives. This applies to the file-system and object-storage readers, `pw.io.sqlite.read`, `pw.io.postgres.read`, `pw.io.mysql.read`, `pw.io.mssql.read`, `pw.io.mongodb.read`, `pw.io.elasticsearch.read`, `pw.io.deltalake.read`, `pw.io.iceberg.read`, `pw.io.kafka.read`, `pw.io.kinesis.read`, `pw.io.mqtt.read`, `pw.io.nats.read`, `pw.io.rabbitmq.read` and `pw.io.pulsar.read`. A notebook or service that runs the pipeline again in the same process no longer competes with the readers of the failed run.
 
 ## [0.34.0] - 2026-12-08
 

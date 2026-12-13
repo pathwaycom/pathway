@@ -6,7 +6,6 @@ use std::any::type_name;
 use std::borrow::Borrow;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use log::warn;
@@ -23,7 +22,7 @@ use crate::python_api::PythonSubject;
 
 use super::{
     CommitPossibility, ConversionError, DataEventType, PythonConnectorEventType, ReadError,
-    ReadResult, Reader, ReaderBuilder, ReaderContext, ReaderInterrupter, SpecialEvent, StorageType,
+    ReadResult, Reader, ReaderBuilder, ReaderContext, SpecialEvent, StopSignal, StorageType,
     ValuesMap,
 };
 use pyo3::prelude::*;
@@ -31,7 +30,7 @@ use pyo3::prelude::*;
 pub struct PythonReaderBuilder {
     subject: Py<PythonSubject>,
     schema: HashMap<String, Type>,
-    interrupted: Arc<AtomicBool>,
+    stop: StopSignal,
 }
 
 pub struct PythonReader {
@@ -41,7 +40,7 @@ pub struct PythonReader {
     current_external_offset: Arc<[u8]>,
     is_initialized: bool,
     is_finished: bool,
-    interrupted: Arc<AtomicBool>,
+    stop: StopSignal,
 
     #[allow(unused)]
     python_thread_state: PythonThreadState,
@@ -49,10 +48,20 @@ pub struct PythonReader {
 
 impl PythonReaderBuilder {
     pub fn new(subject: Py<PythonSubject>, schema: HashMap<String, Type>) -> Self {
+        let stop = StopSignal::new();
+        // A subject waiting in its `read` is woken by `_interrupt_read`.
+        let interrupt_read = Python::attach(|py| subject.borrow(py).interrupt_read.clone_ref(py));
+        stop.on_stop(move || {
+            Python::attach(|py| {
+                if let Err(e) = interrupt_read.call0(py) {
+                    warn!("Failed to interrupt the Python connector: {e}");
+                }
+            });
+        });
         Self {
             subject,
             schema,
-            interrupted: Arc::new(AtomicBool::new(false)),
+            stop,
         }
     }
 }
@@ -63,7 +72,7 @@ impl ReaderBuilder for PythonReaderBuilder {
         let Self {
             subject,
             schema,
-            interrupted,
+            stop,
         } = *self;
 
         Ok(Box::new(PythonReader {
@@ -73,23 +82,13 @@ impl ReaderBuilder for PythonReaderBuilder {
             total_entries_read: 0,
             is_initialized: false,
             is_finished: false,
-            interrupted,
+            stop,
             current_external_offset: vec![].into(),
         }))
     }
 
-    fn interrupter(&self) -> Option<ReaderInterrupter> {
-        let interrupted = self.interrupted.clone();
-        let interrupt_read =
-            Python::attach(|py| self.subject.borrow(py).interrupt_read.clone_ref(py));
-        Some(Box::new(move || {
-            interrupted.store(true, Ordering::SeqCst);
-            Python::attach(|py| {
-                if let Err(e) = interrupt_read.call0(py) {
-                    warn!("Failed to interrupt the Python connector: {e}");
-                }
-            });
-        }))
+    fn stop_signal(&self) -> Option<StopSignal> {
+        Some(self.stop.clone())
     }
 
     fn short_description(&self) -> Cow<'static, str> {
@@ -178,9 +177,9 @@ impl Reader for PythonReader {
     }
 
     fn read(&mut self) -> Result<ReadResult, ReadError> {
-        // An interrupted reader stops without finishing the subject: `end` would
-        // wait for its `run`, which may never return.
-        if self.interrupted.load(Ordering::SeqCst) {
+        // A stopped reader doesn't finish the subject: `end` would wait for
+        // its `run`, which may never return.
+        if self.stop.is_stopped() {
             return Ok(ReadResult::Finished);
         }
         if !self.is_initialized {
@@ -194,7 +193,7 @@ impl Reader for PythonReader {
         Python::attach(|py| {
             let event = self.subject.borrow(py).read.call0(py)?;
             if event.is_none(py) {
-                // `_interrupt_read` woke us up, see `interrupter`.
+                // `_interrupt_read` woke us up, see `PythonReaderBuilder::new`.
                 return Ok(ReadResult::Finished);
             }
             let (py_event, key, objects): (

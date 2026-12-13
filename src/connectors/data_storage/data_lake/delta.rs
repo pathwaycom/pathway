@@ -56,7 +56,7 @@ use crate::connectors::data_storage::data_lake::buffering::PayloadType;
 use crate::connectors::data_storage::data_lake::ArrowDataType;
 use crate::connectors::data_storage::scanner::S3Scanner;
 use crate::connectors::data_storage::{
-    CommitPossibility, ConnectorMode, ConversionError, ValuesMap,
+    CommitPossibility, ConnectorMode, ConversionError, StopSignal, ValuesMap,
 };
 use crate::connectors::metadata::ParquetMetadata;
 use crate::connectors::{
@@ -961,6 +961,7 @@ pub struct DeltaTableReader {
     backfilling_entries_queue: VecDeque<BackfillingEntry>,
     // The table's storage client must keep using the runtime that opened it.
     runtime: std::sync::Arc<TokioRuntime>,
+    stop: StopSignal,
 }
 
 const APPEND_ONLY_PROPERTY_NAME: &str = "delta.appendOnly";
@@ -1076,6 +1077,7 @@ impl DeltaTableReader {
             rows_read_within_version: 0,
             current_action: None,
             runtime: std::sync::Arc::new(runtime),
+            stop: StopSignal::new(),
         })
     }
 
@@ -1589,6 +1591,7 @@ impl DeltaTableReader {
 
     fn upgrade_table_version(&mut self, is_polling_enabled: bool) -> Result<(), ReadError> {
         let runtime = self.runtime.clone();
+        let stop = self.stop.clone();
         runtime.block_on(async {
             self.parquet_files_queue.clear();
             let mut sleep_duration = DELTA_LAKE_INITIAL_POLL_DURATION;
@@ -1603,8 +1606,15 @@ impl DeltaTableReader {
                     if !is_polling_enabled {
                         break;
                     }
-                    // Fully up to date, no changes yet
-                    tokio::time::sleep(sleep_duration).await;
+                    // Fully up to date, no changes yet. A stopped reader
+                    // leaves the queue empty, so its `read()` finishes.
+                    if stop
+                        .until_stopped(tokio::time::sleep(sleep_duration))
+                        .await
+                        .is_none()
+                    {
+                        break;
+                    }
                     sleep_duration *= DELTA_LAKE_POLL_BACKOFF;
                     if sleep_duration > DELTA_LAKE_MAX_POLL_DURATION {
                         sleep_duration = DELTA_LAKE_MAX_POLL_DURATION;
@@ -1722,6 +1732,10 @@ impl DeltaTableReader {
 }
 
 impl Reader for DeltaTableReader {
+    fn stop_signal(&self) -> Option<StopSignal> {
+        Some(self.stop.clone())
+    }
+
     fn read(&mut self) -> Result<ReadResult, ReadError> {
         let mut row_map = if let Some(maybe_row_map) = self.backfilling_entries_queue.pop_front() {
             match maybe_row_map {

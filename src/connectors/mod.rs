@@ -48,7 +48,7 @@ use crate::retry::RetryConfig;
 
 use data_format::{ParseError, ParseResult, ParsedEvent, ParsedEventWithErrors, Parser};
 use data_storage::{
-    DataEventType, ReadError, ReadResult, Reader, ReaderBuilder, ReaderContext, ReaderInterrupter,
+    DataEventType, ReadError, ReadResult, Reader, ReaderBuilder, ReaderContext, StopSignal,
     WriteError, Writer,
 };
 
@@ -91,7 +91,7 @@ pub trait CustomReader {
 pub struct StartedConnectorState {
     pub poller: Box<dyn FnMut() -> ControlFlow<(), Option<SystemTime>>>,
     pub input_thread_handle: std::thread::JoinHandle<()>,
-    pub interrupter: Option<ReaderInterrupter>,
+    pub stop_signal: Option<StopSignal>,
     pub connector_monitor: Rc<RefCell<ConnectorMonitor>>,
 }
 
@@ -99,13 +99,13 @@ impl StartedConnectorState {
     pub fn new(
         poller: Box<dyn FnMut() -> ControlFlow<(), Option<SystemTime>>>,
         input_thread_handle: std::thread::JoinHandle<()>,
-        interrupter: Option<ReaderInterrupter>,
+        stop_signal: Option<StopSignal>,
         connector_monitor: Rc<RefCell<ConnectorMonitor>>,
     ) -> Self {
         Self {
             poller,
             input_thread_handle,
-            interrupter,
+            stop_signal,
             connector_monitor,
         }
     }
@@ -459,6 +459,7 @@ impl Connector {
         wakeup: &WorkerWakeup,
         error_reporter: &(impl ReportError + 'static),
         mut group: Option<ConnectorGroupAccessor>,
+        stop_signal: &StopSignal,
     ) {
         let mut consecutive_errors = 0;
         // Backoff applied between failed `reader.read()` calls. This loop
@@ -505,7 +506,7 @@ impl Connector {
                                 let mut entries_for_sending = Vec::new();
                                 let mut approvals = Vec::new();
                                 let mut disconnected = false;
-                                for entry in entries {
+                                'entries: for entry in entries {
                                     let mut can_be_sent = group.can_entry_be_sent(&entry);
                                     while can_be_sent.is_wait() {
                                         if !entries_for_sending.is_empty() {
@@ -524,8 +525,14 @@ impl Connector {
                                             }
                                         }
                                         let retry_future = can_be_sent.expect_wait();
-                                        futures::executor::block_on(retry_future)
-                                            .expect("retry sender must not drop");
+                                        let Some(retry) = futures::executor::block_on(
+                                            stop_signal.until_stopped(retry_future),
+                                        ) else {
+                                            // Stopped: give up the entries.
+                                            disconnected = true;
+                                            break 'entries;
+                                        };
+                                        retry.expect("retry sender must not drop");
                                         can_be_sent = group.can_entry_be_sent(&entry);
                                     }
                                     if disconnected {
@@ -577,6 +584,11 @@ impl Connector {
                     }
                     consecutive_errors = 0;
                 }
+                Err(_) if stop_signal.is_stopped() => {
+                    // A wait cut short by the stop often ends with an error;
+                    // the run is aborted already, so it is not reported.
+                    break;
+                }
                 Err(error) => {
                     // The gathered rows must not wait out the backoff below.
                     if !Self::send_batch(sender, reader, &mut batch) {
@@ -595,7 +607,9 @@ impl Connector {
                     }
                     // Pause before the loop retries `read()`, growing the delay
                     // while errors persist (see `error_backoff` above).
-                    error_backoff.sleep_after_error();
+                    if stop_signal.sleep(error_backoff.next_delay()) {
+                        break;
+                    }
                 }
             }
 
@@ -737,7 +751,9 @@ impl Connector {
             parser.short_description()
         );
         let reader_name = reader.name(unique_name);
-        let interrupter = reader.interrupter();
+        let reader_stop_signal = reader.stop_signal();
+        // Readers without a signal of their own get one that is never stopped.
+        let stop_signal = reader_stop_signal.clone().unwrap_or_default();
         let reader_name_2 = reader_name.clone();
         let session_type = parser.session_type();
         let in_connector_group = self.group.is_some();
@@ -798,6 +814,7 @@ impl Connector {
                         &wakeup,
                         reporter,
                         realtime_reader_group,
+                        &stop_signal,
                     );
                 }
 
@@ -988,7 +1005,7 @@ impl Connector {
         Ok(StartedConnectorState::new(
             poller,
             input_thread_handle,
-            interrupter,
+            reader_stop_signal,
             cloned_connector_monitor,
         ))
     }

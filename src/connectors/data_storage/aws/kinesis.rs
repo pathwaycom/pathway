@@ -22,7 +22,7 @@ use tokio::runtime::Runtime as TokioRuntime;
 
 use crate::connectors::data_format::FormatterContext;
 use crate::connectors::data_storage::sharding::ShardSelector;
-use crate::connectors::data_storage::{MessageQueueTopic, ReaderContext};
+use crate::connectors::data_storage::{MessageQueueTopic, ReaderContext, StopSignal};
 use crate::connectors::{OffsetKey, OffsetValue};
 use crate::connectors::{ReadError, ReadResult, Reader, StorageType, WriteError, Writer};
 use crate::persistence::frontier::OffsetAntichain;
@@ -200,18 +200,26 @@ impl ShardSet {
         std::cmp::min(fair_share, remaining_duration)
     }
 
-    fn next_shard_id(&mut self, runtime: &TokioRuntime, client: &Client) -> String {
+    /// Returns `None` if `stop` is stopped while waiting for the next round.
+    fn next_shard_id(
+        &mut self,
+        runtime: &TokioRuntime,
+        client: &Client,
+        stop: &StopSignal,
+    ) -> Option<String> {
         loop {
             let mut update_is_needed = false;
             if self.assigned_shards.is_empty() {
                 // Update, case 1: we've read everything we could.
                 let iteration_elapsed = self.last_updated_at.elapsed();
-                if iteration_elapsed < self.round_robin_duration {
-                    std::thread::sleep(
+                if iteration_elapsed < self.round_robin_duration
+                    && stop.sleep(
                         self.round_robin_duration
                             .checked_sub(iteration_elapsed)
                             .unwrap(),
-                    );
+                    )
+                {
+                    return None;
                 }
                 update_is_needed = true;
             } else if self.had_full_round_robin
@@ -244,7 +252,7 @@ impl ShardSet {
         self.assigned_shards.push_back(shard);
         self.had_full_round_robin |= shard_id == self.last_shard_id;
 
-        shard_id
+        Some(shard_id)
     }
 }
 
@@ -257,6 +265,7 @@ pub struct KinesisReader {
     shard_offsets: HashMap<String, String>,
     entries_read: VecDeque<ReadResult>,
     shard_offset_keys: HashMap<String, OffsetKey>,
+    stop: StopSignal,
 }
 
 impl KinesisReader {
@@ -282,6 +291,7 @@ impl KinesisReader {
             shard_offsets: HashMap::new(),
             entries_read: VecDeque::new(),
             shard_offset_keys: HashMap::new(),
+            stop: StopSignal::new(),
         })
     }
 
@@ -336,6 +346,10 @@ impl KinesisReader {
 }
 
 impl Reader for KinesisReader {
+    fn stop_signal(&self) -> Option<StopSignal> {
+        Some(self.stop.clone())
+    }
+
     fn seek(&mut self, frontier: &OffsetAntichain) -> Result<(), ReadError> {
         self.operated_set
             .update_assigned_shards(&self.runtime, &self.client)?;
@@ -377,7 +391,12 @@ impl Reader for KinesisReader {
 
     fn read(&mut self) -> Result<ReadResult, ReadError> {
         while self.entries_read.is_empty() {
-            let shard_id = self.operated_set.next_shard_id(&self.runtime, &self.client);
+            let Some(shard_id) =
+                self.operated_set
+                    .next_shard_id(&self.runtime, &self.client, &self.stop)
+            else {
+                return Ok(ReadResult::Finished);
+            };
 
             let started_at = Instant::now();
             let max_query_duration = self.operated_set.max_shard_query_duration(&started_at);

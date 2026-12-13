@@ -21,7 +21,7 @@ use tokio::runtime::Handle as TokioHandle;
 use tokio::runtime::Runtime as TokioRuntime;
 
 use crate::connectors::data_format::{FormatterContext, PathwayHeadersCache};
-use crate::connectors::data_storage::{DeferredAckWorker, MessageQueueTopic};
+use crate::connectors::data_storage::{DeferredAckWorker, MessageQueueTopic, StopSignal};
 use crate::connectors::{
     DataEventType, OffsetKey, OffsetValue, ReadError, ReadResult, Reader, ReaderContext,
     StorageType, WriteError, Writer,
@@ -89,12 +89,23 @@ pub struct NatsReader {
     // Entries are pushed in the reading order, so the sequence numbers grow
     // monotonically and every acknowledged frontier cuts off a queue prefix.
     pending_acks: Arc<Mutex<VecDeque<(usize, NatsAcker)>>>,
+    stop: StopSignal,
 }
 
 impl Reader for NatsReader {
+    fn stop_signal(&self) -> Option<StopSignal> {
+        Some(self.stop.clone())
+    }
+
     fn read(&mut self) -> Result<ReadResult, ReadError> {
         let poller = self.poller.as_mut().expect("poller is set until drop");
-        if let Some((message, acker)) = self.runtime.block_on(async { poller.poll().await })? {
+        let Some(outcome) = self
+            .runtime
+            .block_on(self.stop.until_stopped(poller.poll()))
+        else {
+            return Ok(ReadResult::Finished);
+        };
+        if let Some((message, acker)) = outcome? {
             self.total_entries_read += 1;
             if let Some(acker) = acker {
                 if self.deferred_mode {
@@ -176,6 +187,7 @@ impl NatsReader {
             total_entries_read: 0,
             deferred_mode: false,
             pending_acks: Arc::new(Mutex::new(VecDeque::new())),
+            stop: StopSignal::new(),
         }
     }
 }

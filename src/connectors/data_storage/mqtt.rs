@@ -16,7 +16,7 @@ use crate::persistence::frontier::OffsetAntichain;
 
 use super::{
     DataEventType, DeferredAckWorker, MessageQueueTopic, ReadError, ReadResult, Reader,
-    ReaderContext, StorageType, WriteError, Writer,
+    ReaderContext, StopSignal, StorageType, WriteError, Writer,
 };
 
 pub const MQTT_MAX_MESSAGES_IN_QUEUE: usize = 1024;
@@ -67,6 +67,7 @@ pub struct MqttReader {
     // Messages the broker redelivered during the construction handshake,
     // before the subscription was confirmed. Served before any live traffic.
     preloaded: VecDeque<MqttPublish>,
+    stop: StopSignal,
 }
 
 impl MqttReader {
@@ -78,6 +79,14 @@ impl MqttReader {
         manual_acks: bool,
         preloaded: Vec<MqttPublish>,
     ) -> Self {
+        let stop = StopSignal::new();
+        // A wait for the next event ends once the disconnect request is sent.
+        let disconnecting_client = client.clone();
+        stop.on_stop(move || {
+            if let Err(e) = disconnecting_client.try_disconnect() {
+                warn!("Failed to disconnect the stopped MQTT reader: {e}");
+            }
+        });
         Self {
             client,
             connection,
@@ -91,6 +100,7 @@ impl MqttReader {
                 connection_epoch: 0,
             })),
             preloaded: preloaded.into(),
+            stop,
         }
     }
 
@@ -126,11 +136,18 @@ impl MqttReader {
 }
 
 impl Reader for MqttReader {
+    fn stop_signal(&self) -> Option<StopSignal> {
+        Some(self.stop.clone())
+    }
+
     fn read(&mut self) -> Result<ReadResult, ReadError> {
         if let Some(message) = self.preloaded.pop_front() {
             return Ok(self.on_publish(message));
         }
         loop {
+            if self.stop.is_stopped() {
+                return Ok(ReadResult::Finished);
+            }
             let event = match self.connection.recv() {
                 Ok(event) => event?,
                 Err(e) => {

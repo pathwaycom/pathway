@@ -19,7 +19,7 @@ mod windows;
 
 use crate::connectors::adaptors::{InputAdaptor, UpsertSession};
 use crate::connectors::data_format::{Formatter, FormatterContext, Parser};
-use crate::connectors::data_storage::{ReaderBuilder, ReaderInterrupter, Writer};
+use crate::connectors::data_storage::{ReaderBuilder, StopSignal, Writer};
 use crate::connectors::monitoring::{ConnectorMonitor, OutputConnectorStats};
 use crate::connectors::synchronization::{
     ConnectorGroupDescriptor, ConnectorSynchronizer, SharedConnectorSynchronizer,
@@ -737,7 +737,7 @@ struct DataflowGraphInner<S: MaybeTotalScope> {
     flushers: Vec<Box<dyn FnMut() -> SystemTime>>,
     pollers: Vec<Poller>,
     connector_threads: Vec<JoinHandle<()>>,
-    interruptible_connector_threads: Vec<(JoinHandle<()>, ReaderInterrupter)>,
+    interruptible_connector_threads: Vec<(JoinHandle<()>, StopSignal)>,
     connector_monitors: Vec<Rc<RefCell<ConnectorMonitor>>>,
     error_reporter: ErrorReporter,
     input_probe: ProbeHandle<S::Timestamp>,
@@ -4307,9 +4307,9 @@ impl<S: MaybeTotalScope<MaybeTotalTimestamp = Timestamp>> DataflowGraphInner<S> 
             )?;
 
             self.pollers.push(state.poller);
-            if let Some(interrupter) = state.interrupter {
+            if let Some(stop_signal) = state.stop_signal {
                 self.interruptible_connector_threads
-                    .push((state.input_thread_handle, interrupter));
+                    .push((state.input_thread_handle, stop_signal));
             } else {
                 self.connector_threads.push(state.input_thread_handle);
             }
@@ -7475,18 +7475,19 @@ impl<S: MaybeTotalScope<MaybeTotalTimestamp = Timestamp>> Graph for OuterDataflo
 /// The longest an aborted run waits for interrupted readers to stop.
 const INTERRUPTED_READERS_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Stops the reader threads that call into Python and waits for them, so that
-/// none of them still uses the interpreter once the run has returned to Python.
-fn stop_interruptible_connector_threads(threads: Vec<(JoinHandle<()>, ReaderInterrupter)>) {
+/// Stops the reader threads that have a stop signal and waits for them, so
+/// that none of them keeps its connections open or still uses the interpreter
+/// once the run has returned to Python.
+fn stop_interruptible_connector_threads(threads: Vec<(JoinHandle<()>, StopSignal)>) {
     let handles: Vec<_> = threads
         .into_iter()
-        .map(|(handle, interrupter)| {
-            interrupter();
+        .map(|(handle, stop_signal)| {
+            stop_signal.stop();
             handle
         })
         .collect();
-    // A reader may be blocked somewhere an interrupt can't reach (e.g. waiting
-    // for its connector group): don't let it hang the shutdown.
+    // A reader may be blocked somewhere the signal can't reach (e.g. in a call
+    // to its source that can't be woken): don't let it hang the shutdown.
     let deadline = Instant::now() + INTERRUPTED_READERS_STOP_TIMEOUT;
     while handles.iter().any(|handle| !handle.is_finished()) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
@@ -7598,7 +7599,22 @@ where
                     telemetry_config.clone(),
                     graph.worker_index(),
                 );
-                let res = logic(&graph).unwrap_with_reporter(&error_reporter);
+                let res = match catch_unwind(AssertUnwindSafe(|| {
+                    logic(&graph).unwrap_with_reporter(&error_reporter)
+                })) {
+                    Ok(res) => res,
+                    Err(panic_payload) => {
+                        // The readers built before the failure are running
+                        // already: stop them as an aborted run does.
+                        let mut inner = graph.0.borrow_mut();
+                        drop(std::mem::take(&mut inner.pollers));
+                        stop_interruptible_connector_threads(std::mem::take(
+                            &mut inner.interruptible_connector_threads,
+                        ));
+                        drop(inner);
+                        resume_unwind(panic_payload);
+                    }
+                };
                 let stats_monitor_local = if graph.worker_index() == 0 {
                     let mut stats_monitor = stats_monitor.lock().unwrap();
                     std::mem::take(&mut *stats_monitor)

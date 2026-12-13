@@ -20,7 +20,7 @@ use pathway_engine::connectors::data_storage::scanner::FilesystemScanner;
 use pathway_engine::connectors::data_storage::sharding::ShardSelector;
 use pathway_engine::connectors::data_storage::{
     ConnectorMode, DataEventType, ReadError, ReadMethod, ReadResult, Reader, ReaderBuilder,
-    ReaderContext,
+    ReaderContext, StopSignal,
 };
 use pathway_engine::connectors::data_tokenize::{BufReaderTokenizer, CsvTokenizer};
 use pathway_engine::connectors::posix_like::PosixLikeReader;
@@ -121,6 +121,7 @@ pub fn full_cycle_read(
         &wakeup,
         &reporter,
         None,
+        &StopSignal::default(),
     );
     // Batched rows are looked at message by message, like the plain ones.
     let result: Vec<Entry> = get_entries_in_receiver(receiver)

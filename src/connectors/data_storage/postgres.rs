@@ -32,8 +32,8 @@ use uuid::Uuid;
 use crate::async_runtime::create_async_tokio_runtime;
 use crate::connectors::data_format::FormatterContext;
 use crate::connectors::data_storage::{
-    format_error_chain, CommitPossibility, ConversionError, SqlQueryTemplate, TableContext,
-    TableWriterInitMode, ValuesMap,
+    format_error_chain, CommitPossibility, ConversionError, SqlQueryTemplate, StopSignal,
+    TableContext, TableWriterInitMode, ValuesMap,
 };
 use crate::connectors::metadata::PostgresMetadata;
 use crate::connectors::{
@@ -4149,6 +4149,7 @@ pub struct PsqlReader {
     collection_keys: HashSet<Option<Vec<Value>>>,
     is_initialized: bool,
     total_entries_read: usize,
+    stop: StopSignal,
 }
 
 /// `PostgreSQL` built-in scalar types that neither the reader's
@@ -4532,6 +4533,13 @@ impl PsqlReader {
             None
         };
 
+        let stop = StopSignal::new();
+        if let Some(wal_reader) = &wal_reader {
+            // A cancelled replication stream ends its read with `Finished`.
+            let cancel_token = wal_reader.cancel_token.clone();
+            stop.on_stop(move || cancel_token.cancel());
+        }
+
         Ok(Self {
             client,
             table_ctx,
@@ -4540,6 +4548,7 @@ impl PsqlReader {
             collection_keys: HashSet::new(),
             is_initialized: false,
             total_entries_read: 0,
+            stop,
         })
     }
 
@@ -5028,6 +5037,10 @@ impl PsqlReader {
 }
 
 impl Reader for PsqlReader {
+    fn stop_signal(&self) -> Option<StopSignal> {
+        Some(self.stop.clone())
+    }
+
     fn seek(&mut self, _frontier: &OffsetAntichain) -> Result<(), ReadError> {
         Err(ReadError::PersistenceNotSupported(StorageType::Postgres))
     }

@@ -6,11 +6,10 @@ use std::collections::VecDeque;
 use std::io::Cursor;
 use std::mem::take;
 use std::sync::Arc;
-use std::thread::sleep;
 use std::time::Duration;
 
 use crate::connectors::data_storage::scanner::{PosixLikeScanner, QueuedAction};
-use crate::connectors::data_storage::{CommitPossibility, ConnectorMode};
+use crate::connectors::data_storage::{CommitPossibility, ConnectorMode, StopSignal};
 use crate::connectors::data_tokenize::Tokenize;
 use crate::connectors::metadata::FileLikeMetadata;
 use crate::connectors::{
@@ -53,6 +52,7 @@ pub struct PosixLikeReader {
     cached_object_storage: CachedObjectStorage,
     current_action: Option<CurrentAction>,
     scanner_actions_queue: VecDeque<QueuedAction>,
+    stop: StopSignal,
 }
 
 impl PosixLikeReader {
@@ -75,11 +75,16 @@ impl PosixLikeReader {
             current_action: None,
             scanner_actions_queue: VecDeque::new(),
             cached_object_storage: CachedObjectStorage::new(Box::new(MockKVStorage {}))?,
+            stop: StopSignal::new(),
         })
     }
 }
 
 impl Reader for PosixLikeReader {
+    fn stop_signal(&self) -> Option<StopSignal> {
+        Some(self.stop.clone())
+    }
+
     fn seek(&mut self, frontier: &OffsetAntichain) -> Result<(), ReadError> {
         let offset_value = frontier.get_offset(&OffsetKey::Empty);
         let Some(offset_value) = offset_value else {
@@ -275,7 +280,9 @@ impl PosixLikeReader {
                         }
                         if self.scanner_actions_queue.is_empty() {
                             // Don't poll the backend too often.
-                            sleep(Self::sleep_duration());
+                            if self.stop.sleep(Self::sleep_duration()) {
+                                return Ok(None);
+                            }
                         }
                     } else {
                         return Ok(None);

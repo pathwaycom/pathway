@@ -5,7 +5,6 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::take;
 use std::str::from_utf8;
-use std::thread::sleep;
 use std::time::Duration;
 
 use crate::connectors::data_format::{
@@ -13,8 +12,8 @@ use crate::connectors::data_format::{
     FormatterContext,
 };
 use crate::connectors::data_storage::{
-    CommitPossibility, ConversionError, SqlQueryTemplate, TableContext, TableWriterInitMode,
-    ValuesMap, WriteError, Writer,
+    CommitPossibility, ConversionError, SqlQueryTemplate, StopSignal, TableContext,
+    TableWriterInitMode, ValuesMap, WriteError, Writer,
 };
 use crate::connectors::metadata::SQLiteMetadata;
 use crate::connectors::offset::EMPTY_OFFSET;
@@ -687,6 +686,7 @@ enum RowIdentity {
 
 pub struct SqliteReader {
     connection: SqliteConnection,
+    stop: StopSignal,
     table_name: String,
     schema: Vec<(String, Type)>,
     row_identity: RowIdentity,
@@ -818,8 +818,14 @@ impl SqliteReader {
             }
         };
 
+        let stop = StopSignal::new();
+        // Cuts short a query that is running when the reader is stopped.
+        let interrupt_handle = connection.get_interrupt_handle();
+        stop.on_stop(move || interrupt_handle.interrupt());
+
         Ok(Self {
             connection,
+            stop,
             table_name,
             schema,
             row_identity,
@@ -834,19 +840,21 @@ impl SqliteReader {
     /// There are also hooks, but they only work for changes happened in the same
     /// connection.
     /// More details why hooks don't help here: <https://sqlite.org/forum/forumpost/3174b39eeb79b6a4>
-    pub fn data_version(&self) -> i64 {
-        loop {
+    /// Returns `None` if the reader is stopped before the version is known.
+    pub fn data_version(&self) -> Option<i64> {
+        while !self.stop.is_stopped() {
             let version: ::rusqlite::Result<i64> = self.connection.pragma_query_value(
                 Some("main"),
                 SQLITE_DATA_VERSION_PRAGMA,
                 |row| row.get(0),
             );
             match version {
-                Ok(version) => return version,
+                Ok(version) => return Some(version),
                 Err(e) => error!("pragma.data_version request has failed: {e}"),
             }
-            sleep(Self::retry_after_error_period());
+            self.stop.sleep(Self::retry_after_error_period());
         }
+        None
     }
 
     /// Convert raw `SQLite` field into one of internal value types.
@@ -1207,6 +1215,10 @@ impl SqliteReader {
 }
 
 impl Reader for SqliteReader {
+    fn stop_signal(&self) -> Option<StopSignal> {
+        Some(self.stop.clone())
+    }
+
     fn seek(&mut self, _frontier: &OffsetAntichain) -> Result<(), ReadError> {
         // SQLite has no change-log history to replay, so persistent
         // resumption of `pw.io.sqlite.read` is unsupported. Surface a
@@ -1222,7 +1234,9 @@ impl Reader for SqliteReader {
                 return Ok(queued_update);
             }
 
-            let current_data_version = self.data_version();
+            let Some(current_data_version) = self.data_version() else {
+                return Ok(ReadResult::Finished);
+            };
             if self.last_saved_data_version != Some(current_data_version) {
                 self.load_table()?;
                 self.last_saved_data_version = Some(current_data_version);
@@ -1232,7 +1246,9 @@ impl Reader for SqliteReader {
             }
             // Sleep to avoid non-stop pragma requests of a table
             // that did not change
-            sleep(Self::wait_period());
+            if self.stop.sleep(Self::wait_period()) {
+                return Ok(ReadResult::Finished);
+            }
         }
     }
 

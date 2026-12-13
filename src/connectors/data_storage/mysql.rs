@@ -23,8 +23,8 @@ use mysql::{
 
 use crate::connectors::data_format::{FormatterContext, FormatterError};
 use crate::connectors::data_storage::{
-    CommitPossibility, ConnectorMode, ConversionError, SqlQueryTemplate, TableWriterInitMode,
-    ValuesMap,
+    CommitPossibility, ConnectorMode, ConversionError, SqlQueryTemplate, StopSignal,
+    TableWriterInitMode, ValuesMap,
 };
 use crate::connectors::metadata::MysqlMetadata;
 use crate::connectors::offset::{Offset, OffsetKey, OffsetValue, EMPTY_OFFSET};
@@ -1413,6 +1413,7 @@ pub struct MysqlReader {
     /// Persisted coordinates to resume from, populated by `seek()` when
     /// persistence is enabled.
     saved_position: Option<(String, u64)>,
+    stop: StopSignal,
 }
 
 impl MysqlReader {
@@ -1447,6 +1448,7 @@ impl MysqlReader {
             binlog_filename: String::new(),
             binlog_position: 0,
             saved_position: None,
+            stop: StopSignal::new(),
         })
     }
 
@@ -1987,6 +1989,10 @@ fn split_binlog_name(name: &str) -> Option<(&str, u64)> {
 }
 
 impl Reader for MysqlReader {
+    fn stop_signal(&self) -> Option<StopSignal> {
+        Some(self.stop.clone())
+    }
+
     fn read(&mut self) -> Result<ReadResult, ReadError> {
         loop {
             if let Some(result) = self.snapshot.pop() {
@@ -2006,11 +2012,11 @@ impl Reader for MysqlReader {
             // gives up. Pause before propagating so the retry cadence stays
             // bounded — the same interval used between idle binlog polls.
             if let Err(error) = outcome {
-                std::thread::sleep(BINLOG_POLL_INTERVAL);
+                self.stop.sleep(BINLOG_POLL_INTERVAL);
                 return Err(error);
             }
-            if self.snapshot.is_empty() {
-                std::thread::sleep(BINLOG_POLL_INTERVAL);
+            if self.snapshot.is_empty() && self.stop.sleep(BINLOG_POLL_INTERVAL) {
+                return Ok(ReadResult::Finished);
             }
         }
     }

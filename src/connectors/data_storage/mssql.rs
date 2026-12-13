@@ -16,7 +16,7 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use crate::async_runtime::create_async_tokio_runtime;
 use crate::connectors::data_format::FormatterContext;
 use crate::connectors::data_storage::{
-    CommitPossibility, ConnectorMode, ConversionError, SqlQueryTemplate, TableContext,
+    CommitPossibility, ConnectorMode, ConversionError, SqlQueryTemplate, StopSignal, TableContext,
     TableWriterInitMode, ValuesMap,
 };
 use crate::connectors::metadata::MssqlMetadata;
@@ -428,6 +428,7 @@ pub struct MssqlReader {
     /// `cdc.captured_columns`) or only from the source table (so matching
     /// `sys.columns` is enough).
     persistence_enabled: bool,
+    stop: StopSignal,
 }
 
 impl MssqlReader {
@@ -459,6 +460,7 @@ impl MssqlReader {
             tracks_lsn: false,
             saved_last_lsn: None,
             persistence_enabled: false,
+            stop: StopSignal::new(),
         })
     }
 
@@ -1670,6 +1672,10 @@ impl MssqlReader {
 }
 
 impl Reader for MssqlReader {
+    fn stop_signal(&self) -> Option<StopSignal> {
+        Some(self.stop.clone())
+    }
+
     fn seek(&mut self, frontier: &OffsetAntichain) -> Result<(), ReadError> {
         // The engine only calls `seek` when persistence is configured.  In
         // that case CDC is mandatory — the LSN we persist comes from CDC —
@@ -1699,8 +1705,8 @@ impl Reader for MssqlReader {
                 self.poll_cdc_changes().inspect_err(|_e| {
                     self.client = None;
                 })?;
-                if self.snapshot.is_empty() {
-                    std::thread::sleep(Self::wait_period());
+                if self.snapshot.is_empty() && self.stop.sleep(Self::wait_period()) {
+                    return Ok(ReadResult::Finished);
                 }
             } else {
                 return Ok(ReadResult::Finished);
