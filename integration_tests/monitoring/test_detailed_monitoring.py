@@ -44,7 +44,13 @@ def test_monitoring_license_detailed_metrics_created(
     assert db_file_path.is_file()
 
 
-@pytest.mark.flaky(reruns=2)
+# The dashboard is among the first tests of the suite, and in a full run every
+# suite starts at once: its process imports Pathway and the web stack while the
+# machine is busiest, so starting up can take many times longer than on an idle
+# machine.
+DASHBOARD_STARTUP_TIMEOUT_S = 90
+
+
 def test_web_dashboard_spawn(tmp_path, tcp_port):
     metrics_dir = tmp_path / "metrics"
     metrics_dir.mkdir()
@@ -54,35 +60,56 @@ def test_web_dashboard_spawn(tmp_path, tcp_port):
     port = tcp_port
     env = os.environ.copy()
     env["PATHWAY_DETAILED_METRICS_DIR"] = str(metrics_dir)
-    proc = subprocess.Popen(
-        [
-            "uvicorn",
-            "pathway.web_dashboard.dashboard:app",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-        ],
-        env=env,
-    )
+    log_path = tmp_path / "dashboard.log"
+    with open(log_path, "wb") as log:
+        proc = subprocess.Popen(
+            [
+                "uvicorn",
+                "pathway.web_dashboard.dashboard:app",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+            ],
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+    started = time.monotonic()
+
+    def failure(reason: str) -> str:
+        elapsed = time.monotonic() - started
+        output = log_path.read_text(errors="replace")
+        return f"{reason} after {elapsed:.1f}s; dashboard output:\n{output}"
+
     try:
-        # Wait for server to start
-        for _ in range(30):
+        while True:
+            returncode = proc.poll()
+            if returncode is not None:
+                pytest.fail(failure(f"Dashboard exited with code {returncode}"))
             try:
-                r = requests.get(f"http://127.0.0.1:{port}/")
-                if r.status_code == 200:
-                    break
-            except Exception:
-                time.sleep(0.5)
-        else:
-            pytest.fail("Dashboard did not start in time")
-        # Check main page loads
+                r = requests.get(f"http://127.0.0.1:{port}/", timeout=10)
+                break
+            except requests.RequestException:
+                pass
+            if time.monotonic() - started > DASHBOARD_STARTUP_TIMEOUT_S:
+                pytest.fail(failure("Dashboard did not start"))
+            time.sleep(0.2)
+        # Once it answers at all, it must answer correctly: no more retries.
+        assert r.status_code == 200, failure(f"Main page returned {r.status_code}")
         assert "<html" in r.text.lower()
-        # Check API endpoint returns something
-        r_api = requests.get(f"http://127.0.0.1:{port}/metrics/available_range")
-        assert r_api.status_code == 200
+        r_api = requests.get(
+            f"http://127.0.0.1:{port}/metrics/available_range", timeout=10
+        )
+        assert r_api.status_code == 200, failure(
+            f"available_range returned {r_api.status_code}"
+        )
         assert "min" in r_api.json()
         assert "max" in r_api.json()
     finally:
         proc.terminate()
-        proc.wait()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
