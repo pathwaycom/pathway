@@ -3769,21 +3769,25 @@ impl Scope {
             orig_table.handle,
             new_table.handle,
             false,
+            true,
             table_properties.0,
         )?;
         Table::new(self_, result_table_handle)
     }
 
+    #[pyo3(signature = (orig_table, new_table, table_properties, check_keys=true))]
     pub fn override_table_universe(
         self_: &Bound<Self>,
         orig_table: PyRef<Table>,
         new_table: PyRef<Table>,
         table_properties: TableProperties,
+        check_keys: bool,
     ) -> PyResult<Py<Table>> {
         let result_table_handle = self_.borrow().graph.restrict_or_override_table_universe(
             orig_table.handle,
             new_table.handle,
             true,
+            check_keys,
             table_properties.0,
         )?;
         Table::new(self_, result_table_handle)

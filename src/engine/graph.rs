@@ -802,6 +802,7 @@ pub trait Graph {
         original_table_handle: TableHandle,
         new_table_handle: TableHandle,
         same_universes: bool,
+        check_keys: bool,
         table_properties: Arc<TableProperties>,
     ) -> Result<TableHandle>;
 
@@ -1366,6 +1367,7 @@ impl Graph for ScopedGraph {
         original_table_handle: TableHandle,
         new_table_handle: TableHandle,
         same_universes: bool,
+        check_keys: bool,
         table_properties: Arc<TableProperties>,
     ) -> Result<TableHandle> {
         self.try_with(|g| {
@@ -1373,6 +1375,7 @@ impl Graph for ScopedGraph {
                 original_table_handle,
                 new_table_handle,
                 same_universes,
+                check_keys,
                 table_properties,
             )
         })

@@ -633,7 +633,11 @@ class Scope:
         self, orig_table: Table, new_table: Table, table_properties: TableProperties
     ) -> Table: ...
     def override_table_universe(
-        self, orig_table: Table, new_table: Table, table_properties: TableProperties
+        self,
+        orig_table: Table,
+        new_table: Table,
+        table_properties: TableProperties,
+        check_keys: bool = True,
     ) -> Table: ...
     def reindex_table(
         self,

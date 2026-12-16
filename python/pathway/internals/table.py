@@ -2706,9 +2706,21 @@ id_type=<class 'pathway.engine.Pointer'>>
             universe.lineage = clmn.Lineage(source=source)
 
     @contextualized_operator
-    def _unsafe_promise_universe(self, other: TableLike) -> Table:
-        context = clmn.PromiseSameUniverseContext(self._id_column, other._id_column)
+    def _unsafe_promise_universe(
+        self, other: TableLike, *, check_keys: bool = True
+    ) -> Table:
+        context = clmn.PromiseSameUniverseContext(
+            self._id_column, other._id_column, check_keys=check_keys
+        )
         return self._table_with_context(context)
+
+    def _with_universe_of_unchecked(self, other: TableLike) -> Table:
+        """``with_universe_of`` without the run-time key checks. Only for callers
+        whose universes are equal by construction."""
+        if self._universe == other._universe:
+            return self.copy()
+        universes.promise_are_equal(self, other)
+        return self._unsafe_promise_universe(other, check_keys=False)
 
     @contextualized_operator
     def _unsafe_promise_universe_as_of_now(self, other: TableLike) -> Table:

@@ -2192,6 +2192,7 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
         original_table_handle: TableHandle,
         new_table_handle: TableHandle,
         same_universes: bool,
+        check_keys: bool,
         table_properties: Arc<TableProperties>,
     ) -> Result<TableHandle> {
         let original_values_arranged =
@@ -2208,6 +2209,14 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
                 once((*key, Value::from([new_values.clone(), orig_values.clone()])))
             },
         );
+
+        if !check_keys {
+            // The caller guarantees equal universes, so there is nothing to check.
+            let result = result.filter_out_persisted(&mut self.persistence_wrapper)?;
+            return Ok(self
+                .tables
+                .alloc(Table::from_collection(result).with_properties(table_properties)));
+        }
 
         let trace = table_properties.trace();
         // A key of the new universe with no row in the original table: its
@@ -6336,12 +6345,14 @@ impl<S: MaybeTotalScope> Graph for InnerDataflowGraph<S> {
         original_table_handle: TableHandle,
         new_table_handle: TableHandle,
         same_universes: bool,
+        check_keys: bool,
         table_properties: Arc<TableProperties>,
     ) -> Result<TableHandle> {
         self.0.borrow_mut().restrict_or_override_table_universe(
             original_table_handle,
             new_table_handle,
             same_universes,
+            check_keys,
             table_properties,
         )
     }
@@ -7031,12 +7042,14 @@ impl<S: MaybeTotalScope<MaybeTotalTimestamp = Timestamp>> Graph for OuterDataflo
         original_table_handle: TableHandle,
         new_table_handle: TableHandle,
         same_universes: bool,
+        check_keys: bool,
         table_properties: Arc<TableProperties>,
     ) -> Result<TableHandle> {
         self.0.borrow_mut().restrict_or_override_table_universe(
             original_table_handle,
             new_table_handle,
             same_universes,
+            check_keys,
             table_properties,
         )
     }

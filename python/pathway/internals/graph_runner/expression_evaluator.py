@@ -1112,6 +1112,7 @@ class PromiseSameUniverseEvaluator(
                 output_storage.maybe_flattened_inputs["new_storage"]
             ),
             properties,
+            check_keys=self.context.check_keys,
         )
 
 

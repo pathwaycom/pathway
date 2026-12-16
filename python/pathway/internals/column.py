@@ -956,6 +956,7 @@ class PromiseSameUniverseContext(
 
     orig_id_column: IdColumn
     _id_column: IdColumn
+    check_keys: bool = True
 
     @cached_property
     def universe(self) -> Universe:

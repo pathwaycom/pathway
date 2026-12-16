@@ -36,6 +36,7 @@ def pagerank(edges: pw.Table[Edge], steps: int = 5) -> pw.Table[Result]:
             rank=pw.reducers.sum(outflow.ix(edges.u).flow) + 1_000
         )
 
-        ranks = pw.Table.concat(base, inflows).with_universe_of(degrees)
+        # base and inflows split the vertices of degrees by construction
+        ranks = pw.Table.concat(base, inflows)._with_universe_of_unchecked(degrees)
 
     return ranks
