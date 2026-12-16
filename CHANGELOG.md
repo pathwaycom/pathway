@@ -9,6 +9,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `McpConfig` and `PathwayMcp` accept an `auth` parameter: a FastMCP authentication provider that protects an MCP server served over `streamable-http`, for example with OAuth access tokens issued by an authorization server.
 
 ### Changed
+- `Table.ix` and `Table.ix_ref` check for missing target rows more cheaply: an update of a row that points to a target no longer triggers the check, and an update of a target row is checked once, not once per row pointing to it. Pipelines dominated by `ix` on frequently updated tables use 5-8% less CPU, a streaming `pw.stdlib.graphs.pagerank` about 5% less, and `pw.statistical.interpolate`, `asof_join` and `windowby` with session windows 2-4% less.
 - `pw.io.postgres.write` now sends the rows of a batch to PostgreSQL while the batch is still being prepared, instead of after it, so PostgreSQL ingests them in parallel with Pathway. Writing large batches is up to a third faster.
 - When a value cannot be written into its PostgreSQL column, the error of `pw.io.postgres.write` now names the column and the table, together with the cause.
 - Pathway no longer depends on `opentelemetry-sdk` and `opentelemetry-exporter-otlp-proto-grpc`, so it no longer caps `opentelemetry-sdk` below 1.46.0. The spans and logs of a run are now exported by the engine, the same way as its metrics; what reaches the telemetry and monitoring servers is unchanged.

@@ -2219,16 +2219,18 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
         }
 
         let trace = table_properties.trace();
-        // A key of the new universe with no row in the original table: its
-        // row is missing from the join output.
-        let output_keys = result.map_named(
-            "restrict_or_override_table_universe::output_keys",
-            |(key, _values)| key,
-        );
-        // Include restored keys and join rows when rebuilding missing-key state.
-        // Strip restoration updates only after the fallback rows are computed.
-        let input_keys = new_values_arranged.as_collection(|key, _values| *key);
-        let missing_keys = input_keys.concat(&output_keys.negate());
+        // A key of the new universe with no row in the original table. Keys
+        // only: a value change cancels out in the arrangement, so only
+        // changes of the key sets reach the check. Derived from the persisted
+        // arrangements, so restored state is included.
+        let new_keys: ArrangedBySelf<S, Key> = new_values_arranged
+            .as_collection(|key, _values| *key)
+            .arrange_named("restrict_or_override_table_universe::new_keys");
+        let matched_keys =
+            new_keys.join_core(&original_values_arranged, |key, (), _values| once(*key));
+        let missing_keys = new_keys
+            .as_collection(|key, ()| *key)
+            .concat(&matched_keys.negate());
         let result = self
             .fill_in_missing_rows(
                 &result,
@@ -2726,17 +2728,15 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
 
         let error_reporter = self.error_reporter.clone();
 
-        let key_table_extracted = key_table
-            .values()
-            .map_named("ix_table extracting key values", {
-                let key_column_path = key_column_path.clone();
-                move |(key, values)| {
+        let key_table_extracted =
+            key_table
+                .values()
+                .map_named("ix_table extracting key values", move |(key, values)| {
                     let value = key_column_path
                         .extract(&key, &values)
                         .unwrap_with_reporter(&error_reporter);
                     (key, (values, value))
-                }
-            });
+                });
 
         let error_reporter = self.error_reporter.clone();
         let values_to_keys = match ix_key_policy {
@@ -2784,23 +2784,23 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
                     ))
                 },
             );
-            // A pointer with no target row: its rows are missing from the
-            // join output. The pointers that came out are read back from
-            // the key table's row inside each output row.
-            // Rebuild missing-pointer state from restored rows as well as live
-            // updates; otherwise a newly resolved pointer inserts an error row.
-            let used_pointers = values_to_keys_arranged.as_collection(|pointer, _row| *pointer);
-            let error_reporter = self.error_reporter.clone();
-            let matched_pointers =
-                joined.map_named("ix::matched_pointers", move |(key, values)| {
-                    let key_row = &values.as_tuple().expect("ix output is a tuple")[0];
-                    key_column_path
-                        .extract(&key, key_row)
-                        .unwrap_with_reporter(&error_reporter)
-                        .as_pointer()
-                        .unwrap_with_reporter(&error_reporter)
+            // A pointer with no target row. Pointers are arranged by
+            // themselves, one entry per pointer with its row count, and
+            // matched against the target table: a changed key row cancels out
+            // in the arrangement, and a changed target row is one lookup and
+            // one update weighted by the count, not one per row pointing to
+            // it. Derived from the persisted arrangements, so restored state
+            // is included.
+            let used_pointers: ArrangedBySelf<S, Key> = values_to_keys_arranged
+                .as_collection(|pointer, _row| *pointer)
+                .arrange_named("ix::used_pointers");
+            let matched_pointers = used_pointers
+                .join_core(&to_ix_table_values_arranged, |pointer, (), _row| {
+                    once(*pointer)
                 });
-            let missing_pointers = used_pointers.concat(&matched_pointers.negate());
+            let missing_pointers = used_pointers
+                .as_collection(|pointer, ()| *pointer)
+                .concat(&matched_pointers.negate());
             self.fill_in_missing_rows(
                 &joined,
                 &missing_pointers,
