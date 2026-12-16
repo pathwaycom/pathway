@@ -1,23 +1,28 @@
 import multiprocessing as mp
 import time
+import warnings
 from contextlib import asynccontextmanager
 
+import httpx
 import pytest
 from fastmcp import Client
+from fastmcp.server.auth import StaticTokenVerifier
 
 import pathway as pw
 from pathway.tests.utils import run_all
 from pathway.xpacks.llm.mcp_server import McpConfig, McpServable, McpServer, PathwayMcp
 
+TOKEN = "valid-token"
+
 
 @asynccontextmanager
-async def spawn_mcp(target, port, *, name=None, args=()):
+async def spawn_mcp(target, port, *, name=None, args=(), auth=None):
     proc = mp.Process(target=target, name=name, args=args, daemon=True)
     proc.start()
 
     try:
         url = f"http://localhost:{port}/mcp/"
-        async with await _ready_client(url) as client:
+        async with await _ready_client(url, auth=auth) as client:
             yield client
     finally:
         if proc.is_alive():
@@ -26,12 +31,16 @@ async def spawn_mcp(target, port, *, name=None, args=()):
 
 
 async def _ready_client(
-    base_url: str, timeout_s: float = 10.0, interval_s: float = 0.1
+    base_url: str,
+    *,
+    auth: str | None = None,
+    timeout_s: float = 10.0,
+    interval_s: float = 0.1,
 ):
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         try:
-            client = Client(base_url)
+            client = Client(base_url, auth=auth)
 
             async with client:
                 await client.ping()
@@ -307,3 +316,86 @@ async def test_json_input(tcp_port):
     async with spawn_mcp(pipeline, tcp_port) as client:
         response = await client.call_tool("max", {"data": {"a": 10, "b": 20}})
         assert response.content[0].text == "20"
+
+
+def _static_token_auth() -> StaticTokenVerifier:
+    return StaticTokenVerifier(
+        tokens={TOKEN: {"client_id": "test-client", "scopes": []}}
+    )
+
+
+async def _assert_unauthenticated_requests_rejected(port: int) -> None:
+    async with httpx.AsyncClient(follow_redirects=True) as http:
+        for headers in ({}, {"Authorization": "Bearer invalid-token"}):
+            response = await http.post(
+                f"http://localhost:{port}/mcp",
+                headers={"Accept": "application/json, text/event-stream", **headers},
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            )
+            assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_mcp_server_with_auth_accepts_only_valid_tokens(tcp_port):
+    def pipeline():
+        class InputSchema(pw.Schema):
+            msg: str
+
+        def handler(request: pw.Table[InputSchema]) -> pw.Table:
+            return request.select(result=request.msg)
+
+        server = McpServer.get(
+            McpConfig(
+                name="test_server",
+                transport="streamable-http",
+                host="localhost",
+                port=tcp_port,
+                auth=_static_token_auth(),
+            )
+        )
+        server.tool("echo", request_handler=handler, schema=InputSchema)
+        run_all()
+
+    async with spawn_mcp(pipeline, tcp_port, auth=TOKEN) as client:
+        response = await client.call_tool("echo", {"msg": "foo"})
+        assert response.content[0].text == "foo"
+
+        await _assert_unauthenticated_requests_rejected(tcp_port)
+
+
+@pytest.mark.asyncio
+async def test_pathway_mcp_with_auth_accepts_only_valid_tokens(tcp_port):
+    class Echo(McpServable):
+        class Input(pw.Schema):
+            msg: str
+
+        def handler(self, request: pw.Table) -> pw.Table:
+            return request.select(result=request.msg)
+
+        def register_mcp(self, server):
+            server.tool("echo", request_handler=self.handler, schema=self.Input)
+
+    def pipeline():
+        PathwayMcp(
+            transport="streamable-http",
+            host="localhost",
+            port=tcp_port,
+            name="test_server",
+            serve=[Echo()],
+            auth=_static_token_auth(),
+        )
+        run_all()
+
+    async with spawn_mcp(pipeline, tcp_port, auth=TOKEN) as client:
+        response = await client.call_tool("echo", {"msg": "foo"})
+        assert response.content[0].text == "foo"
+
+        await _assert_unauthenticated_requests_rejected(tcp_port)
+
+
+def test_mcp_config_rejects_auth_with_stdio_transport():
+    with warnings.catch_warnings():
+        # the stdio transport is experimental and warns about it
+        warnings.simplefilter("ignore")
+        with pytest.raises(ValueError, match="streamable-http"):
+            McpConfig(transport="stdio", auth=_static_token_auth())

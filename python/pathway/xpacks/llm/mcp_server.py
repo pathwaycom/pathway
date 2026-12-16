@@ -25,6 +25,7 @@ from pathway.optional_import import optional_imports
 if TYPE_CHECKING:
     with optional_imports("xpack-llm"):
         from fastmcp import FastMCP
+        from fastmcp.server.auth import AuthProvider
 
 
 def _generate_handler_signature(schema: type[pw.Schema]):
@@ -111,12 +112,29 @@ class _McpServerSubject(ServerSubject):
 
 @dataclass
 class McpConfig:
-    """A configuration class for the :py:class:`~pathway.xpacks.llm.mcp_server.McpServer`."""
+    """A configuration class for the :py:class:`~pathway.xpacks.llm.mcp_server.McpServer`.
+
+    Args:
+        name: The name of the MCP server instance.
+        transport: The transport protocol used by the server.
+        host: The hostname or IP address to bind the server to.
+            Required with the ``"streamable-http"`` transport.
+        port: The port number to bind the server to.
+            Required with the ``"streamable-http"`` transport.
+        auth: A FastMCP authentication provider (from ``fastmcp.server.auth``) that
+            the server uses to authenticate requests, for example a
+            ``RemoteAuthProvider`` wrapping a ``JWTVerifier`` to accept OAuth access
+            tokens issued by an authorization server. Only supported with the
+            ``"streamable-http"`` transport. If ``None``, requests are not
+            authenticated, unless FastMCP is configured through its environment
+            variables.
+    """
 
     name: str = "pathway-mcp-server"
     transport: Literal["streamable-http", "stdio"] = "streamable-http"
     host: str | None = None
     port: int | None = None
+    auth: AuthProvider | None = None
 
     def __post_init__(self):
         if self.transport not in ["streamable-http", "stdio"]:
@@ -133,6 +151,11 @@ class McpConfig:
             if self.host is not None or self.port is not None:
                 raise ValueError(
                     "Host and port cannot be set when transport is 'stdio'."
+                )
+            if self.auth is not None:
+                raise ValueError(
+                    "Authentication can only be set when transport is "
+                    "'streamable-http'."
                 )
         elif self.transport == "streamable-http":
             if self.host is None or self.port is None:
@@ -186,7 +209,11 @@ class McpServer(PathwayServer):
             from fastmcp import FastMCP
 
         self._config = config
-        self._fastmcp = FastMCP(config.name)
+        if config.auth is not None:
+            self._fastmcp = FastMCP(config.name, auth=config.auth)
+        else:
+            # Without `auth`, FastMCP can still read it from its environment variables
+            self._fastmcp = FastMCP(config.name)
         self._start_mutex = threading.Lock()
         self._thread = None
 
@@ -318,6 +345,8 @@ class PathwayMcp:
         name: The name of the MCP server instance. Defaults to ``"pathway-mcp-server"``.
         serve: A list of :py:class:`~pathway.xpacks.llm.mcp_server.McpServable`
             objects to register with the MCP server.
+        auth: A FastMCP authentication provider that the server uses to authenticate
+            requests. See :py:class:`~pathway.xpacks.llm.mcp_server.McpConfig`.
     """
 
     transport: Literal["streamable-http", "stdio"] = "streamable-http"
@@ -325,6 +354,7 @@ class PathwayMcp:
     port: int | None = None
     name: str = "pathway-mcp-server"
     serve: list[McpServable] = field(default_factory=list)
+    auth: AuthProvider | None = None
 
     def __post_init__(self):
         server = McpServer.get(
@@ -333,6 +363,7 @@ class PathwayMcp:
                 transport=self.transport,
                 host=self.host,
                 port=self.port,
+                auth=self.auth,
             )
         )
         for servable in self.serve:

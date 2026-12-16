@@ -5,6 +5,9 @@ All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
+### Added
+- `McpConfig` and `PathwayMcp` accept an `auth` parameter: a FastMCP authentication provider that protects an MCP server served over `streamable-http`, for example with OAuth access tokens issued by an authorization server.
+
 ### Changed
 - `pw.io.postgres.write` now sends the rows of a batch to PostgreSQL while the batch is still being prepared, instead of after it, so PostgreSQL ingests them in parallel with Pathway. Writing large batches is up to a third faster.
 - When a value cannot be written into its PostgreSQL column, the error of `pw.io.postgres.write` now names the column and the table, together with the cause.
