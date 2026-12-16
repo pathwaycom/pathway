@@ -1722,7 +1722,9 @@ id_type=<class 'pathway.engine.Pointer'>>
                 + f" Type used was {key_dtype}. Indexed id type was {supertype}."
             )
         if optional and isinstance(key_dtype, dt.Optional):
-            self_ = self.update_types(
+            # Unmark primary keys: widening them would change the id type.
+            self_ = self.select(*self) if self.schema.primary_key_columns() else self
+            self_ = self_.update_types(
                 **{name: dt.Optional(self.typehints()[name]) for name in self.keys()}
             )
         else:
