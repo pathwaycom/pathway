@@ -9,9 +9,10 @@ from pathway.internals import api, graph_runner
 from pathway.internals.config import local_pathway_config
 from pathway.internals.graph_runner import telemetry
 from pathway.internals.parse_graph import G
-from pathway.tests.utils import T
+from pathway.tests.utils import T, only_standard_build
 
 
+@only_standard_build
 @pytest.mark.skipif(
     not os.environ.get("PATHWAY_LICENSE_KEY"), reason="license required"
 )

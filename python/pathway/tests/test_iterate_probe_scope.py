@@ -4,9 +4,10 @@ import pathway as pw
 from pathway.internals import api, graph_runner
 from pathway.internals.config import local_pathway_config
 from pathway.internals.parse_graph import G
-from pathway.tests.utils import T
+from pathway.tests.utils import T, only_standard_build
 
 
+@only_standard_build
 @pytest.mark.parametrize("level", [pw.MonitoringLevel.NONE, pw.MonitoringLevel.ALL])
 @pytest.mark.parametrize("limit", [1, 2])
 def test_iterate_probe_scope(monkeypatch, level, limit):

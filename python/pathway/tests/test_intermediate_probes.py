@@ -17,11 +17,12 @@ from pathway.internals.graph_runner.operator_handler import (
     ContextualizedIntermediateOperatorHandler,
 )
 from pathway.internals.parse_graph import G
-from pathway.tests.utils import T, make_port_fixture
+from pathway.tests.utils import T, make_port_fixture, only_standard_build
 
 port = make_port_fixture(block_size=16, range_start=40000, range_end=50000)
 
 
+@only_standard_build
 @pytest.mark.parametrize(
     ("level", "interactive", "expected"),
     [
@@ -57,6 +58,7 @@ def test_intermediate_probes_follow_monitoring_consumers(
     assert bool(calls) is expected
 
 
+@only_standard_build
 def test_all_monitoring_on_nonreporting_process_skips_probes(monkeypatch):
     calls = []
     original_probe = api.Scope.probe_table
@@ -82,6 +84,7 @@ def test_all_monitoring_on_nonreporting_process_skips_probes(monkeypatch):
     assert not calls
 
 
+@only_standard_build
 def test_all_monitoring_receives_operator_row_counts(monkeypatch):
     got_metrics = threading.Event()
     counts = []
@@ -113,6 +116,7 @@ def test_all_monitoring_receives_operator_row_counts(monkeypatch):
     assert counts
 
 
+@only_standard_build
 @pytest.mark.parametrize(
     "level, expected",
     [(pw.MonitoringLevel.NONE, False), (pw.MonitoringLevel.ALL, True)],
@@ -154,6 +158,7 @@ def test_intermediate_probes_follow_monitoring_in_iteration(
     assert any(calls) is expected
 
 
+@only_standard_build
 def test_http_monitoring_exports_operator_row_counts(monkeypatch, port):
     monkeypatch.setenv("PATHWAY_MONITORING_HTTP_PORT", str(port))
 
