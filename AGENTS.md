@@ -91,8 +91,14 @@ are declared in `pyproject.toml` (`requires-python`, plus the CI matrix in
 
 ## Working rules
 
-- **Do not commit or push** unless the user, or a skill they invoked, explicitly
-  says so. Apply changes and run checks; the developer reviews and commits.
+- **Commits, pushes and pull requests** depend on where you work:
+  - In the private monorepo (this directory sits under it when
+    `../../.jenkins/` exists), commit, push to feature branches and open pull
+    requests as the task needs, without asking first. Never commit to
+    `develop` or another protected branch, and never force-push.
+  - In a checkout of the public `pathwaycom/pathway` repository, do not commit
+    or push unless the user, or a skill they invoked, explicitly says so.
+    Apply changes and run checks; the developer reviews and commits.
 - Prefer the smallest change that solves the problem; follow the conventions of
   the surrounding code rather than introducing new ones.
 - Public Python functions keep full type annotations; public API functions use
@@ -323,6 +329,33 @@ The service definitions are in the monorepo
 2. If you adjust ports or hosts in test configs for a local run, **revert those
    edits before you finish**.
 3. Run slow suites in parallel: `pytest integration_tests/<suite>/ -n 24`.
+
+Running a suite locally, outside the CI test container, in the monorepo:
+
+- Tests reach services by their compose hostnames (e.g. `mssql`), which do
+  not resolve on the host. Publish the service's port and point the host/port
+  constants in `integration_tests/<suite>/utils.py` at it (and revert them, see
+  above). The `TcpBlackholeProxy`-based stall tests also connect through these
+  constants.
+- The Python client libraries the suites import (`pymssql`,
+  `mysql-connector-python`, `psycopg2-binary`, …) are installed by the
+  integration test `Dockerfile` next to the compose file, not by the
+  development environment. Install the ones your suite needs from that list.
+- Use the development environment that matches the pinned toolchain: if
+  `cargo build` reports that the installed `rustc` is too old for
+  `rust-toolchain.toml`, refresh the environment (`pixi install`, or
+  `pixi shell-hook` from the monorepo root) instead of working around it.
+- If importing `pathway` fails with ``CXXABI_… not found`` for
+  `libpathway_engine.so`, the engine was linked against the environment's
+  `libstdc++`: put the environment's `lib/` directory on `LD_LIBRARY_PATH`.
+- If a native dependency's build fails trying to install into `/usr/local`
+  (e.g. `rdkafka-sys`), build with `DESTDIR=<writable dir>`. On a fresh target
+  directory this redirects the whole CMake install, so later steps fail with
+  misleading errors: `could not find native static library rdkafka`, or
+  ``Could not find `protoc` `` from a crate using `protobuf-src` even when
+  `PROTOC` is set. Copy each mirrored
+  `<DESTDIR>/<target dir>/debug/build/<crate>/<hash>/out/` back over the real
+  `out/` directory and rebuild.
 
 Run integration tests after a series of related changes, not only at the end.
 In a standalone public checkout, run what you can bring up locally and report
