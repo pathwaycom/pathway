@@ -41,25 +41,23 @@ const MAX_MSSQL_RETRIES: usize = 3;
 /// the same metadata locks.
 const MSSQL_ERR_DEADLOCK_VICTIM: u32 = 1205;
 
-/// Classify an MSSQL error as transient: only deadlock-victim (1205) and the
-/// kernel-level ephemeral-port exhaustion that surfaces inside tiberius's
-/// `connect(2)` as `EADDRNOTAVAIL` ("Cannot assign requested address").
-/// Everything else — auth failures, missing tables, syntax errors, persisted
-/// LSN out of retention — is permanent and propagates on the first attempt
-/// so callers see real bugs without backoff latency.
+/// Retry I/O failures and SQL Server deadlock victims (1205) with a fresh
+/// connection. Permanent errors such as TLS, authentication, missing tables,
+/// syntax errors and expired LSNs propagate without retry.
 fn is_transient_mssql(err: &MssqlError) -> bool {
     match err {
-        MssqlError::ConnectionFailed { reason } => {
-            reason.contains("Cannot assign requested address")
-        }
-        MssqlError::Driver(tiberius::error::Error::Server(token)) => {
-            token.code() == MSSQL_ERR_DEADLOCK_VICTIM
-        }
         // An I/O error means the connection itself broke — including the
         // socket guards declaring a silently dead flow (see
         // `crate::connectors::socket_guard`). A retry reconnects from
         // scratch, so it has a realistic chance of succeeding.
-        MssqlError::Driver(tiberius::error::Error::Io { .. }) => true,
+        // `classify_mssql_error` maps every I/O error to `ConnectionFailed`,
+        // so this is the only place where it can show up.
+        MssqlError::ConnectionFailed { reason } => {
+            matches!(reason, tiberius::error::Error::Io { .. })
+        }
+        MssqlError::Driver(tiberius::error::Error::Server(token)) => {
+            token.code() == MSSQL_ERR_DEADLOCK_VICTIM
+        }
         _ => false,
     }
 }
@@ -69,7 +67,16 @@ fn is_transient_read(err: &ReadError) -> bool {
 }
 
 fn is_transient_write(err: &WriteError) -> bool {
-    matches!(err, WriteError::Mssql(m) if is_transient_mssql(m))
+    match err {
+        // A lost connection during a flush can mean COMMIT succeeded but its
+        // acknowledgement was lost. Replaying the batch can duplicate rows.
+        // Preserve the existing pre-connect port-exhaustion retry only.
+        WriteError::Mssql(MssqlError::ConnectionFailed {
+            reason: tiberius::error::Error::Io { message, .. },
+        }) => message.contains("Cannot assign requested address"),
+        WriteError::Mssql(m) => is_transient_mssql(m),
+        _ => false,
+    }
 }
 
 type MssqlClient = Client<Compat<StallGuard<TcpStream>>>;
@@ -93,7 +100,7 @@ pub enum MssqlError {
         "failed to connect to SQL Server: {reason}; \
          verify the Server address and port in the connection string"
     )]
-    ConnectionFailed { reason: String },
+    ConnectionFailed { reason: tiberius::error::Error },
 
     /// SQL Server rejected the login credentials (SQL Server error 18456).
     ///
@@ -740,8 +747,8 @@ impl MssqlReader {
         let config = self.config.clone();
         let runtime = &self.runtime;
 
-        // Retry the whole probe on 1205/EADDRNOTAVAIL — both read-only,
-        // idempotent, with a fresh connection per attempt.
+        // The probe is read-only and idempotent, so retry transient failures
+        // with a fresh connection per attempt.
         let outcome = execute_with_retries_if(
             || {
                 runtime.block_on(async {
@@ -2906,9 +2913,7 @@ const MSSQL_ERR_LSN_OUT_OF_RANGE: u32 = 313;
 fn classify_mssql_error(e: tiberius::error::Error) -> MssqlError {
     match &e {
         tiberius::error::Error::Io { .. } | tiberius::error::Error::Tls(_) => {
-            MssqlError::ConnectionFailed {
-                reason: e.to_string(),
-            }
+            MssqlError::ConnectionFailed { reason: e }
         }
         tiberius::error::Error::Server(token_err) => match token_err.code() {
             MSSQL_ERR_LOGIN_FAILED => MssqlError::AuthenticationFailed {
@@ -2949,4 +2954,36 @@ fn mssql_read_err(e: tiberius::error::Error) -> ReadError {
 #[allow(clippy::needless_pass_by_value)]
 fn mssql_write_err(e: tiberius::error::Error) -> WriteError {
     WriteError::Mssql(classify_mssql_error(e))
+}
+
+#[cfg(test)]
+mod retry_classification_tests {
+    use super::*;
+
+    #[test]
+    fn socket_silence_is_retryable_after_error_classification() {
+        let error = tiberius::error::Error::Io {
+            kind: std::io::ErrorKind::TimedOut,
+            message: "no read progress on the connection for 30s".to_owned(),
+        };
+        let classified = classify_mssql_error(error);
+        assert!(is_transient_mssql(&classified));
+    }
+
+    #[test]
+    fn tls_failure_is_not_retryable_after_error_classification() {
+        let classified = classify_mssql_error(tiberius::error::Error::Tls(
+            "invalid certificate".to_owned(),
+        ));
+        assert!(!is_transient_mssql(&classified));
+    }
+
+    #[test]
+    fn socket_silence_does_not_replay_an_ambiguous_write() {
+        let classified = classify_mssql_error(tiberius::error::Error::Io {
+            kind: std::io::ErrorKind::TimedOut,
+            message: "no read progress on the connection for 30s".to_owned(),
+        });
+        assert!(!is_transient_write(&WriteError::Mssql(classified)));
+    }
 }

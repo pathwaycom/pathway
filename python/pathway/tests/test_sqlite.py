@@ -1632,11 +1632,33 @@ def _reader_thread_ids() -> set[int]:
     for task in pathlib.Path("/proc/self/task").iterdir():
         try:
             name = (task / "comm").read_text().strip()
-        except FileNotFoundError:  # the thread has just finished
+        except (FileNotFoundError, ProcessLookupError):  # the thread has finished
             continue
         if name.startswith("pathway:connect"):
             thread_ids.add(int(task.name))
     return thread_ids
+
+
+def test_reader_thread_ids_ignore_threads_that_exit_during_enumeration(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    tasks = [pathlib.Path(f"/proc/self/task/{tid}") for tid in (1, 2, 3, 4)]
+
+    def read_thread_name(path: pathlib.Path) -> str:
+        match path.parent.name:
+            case "1":
+                return "pathway:connect"
+            case "2":
+                raise ProcessLookupError("thread exited during read")
+            case "3":
+                raise FileNotFoundError("thread exited before open")
+            case _:
+                return "other-thread"
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pathlib.Path, "iterdir", lambda _: iter(tasks))
+        patch.setattr(pathlib.Path, "read_text", read_thread_name)
+        assert _reader_thread_ids() == {1}
 
 
 needs_proc_thread_names = pytest.mark.skipif(

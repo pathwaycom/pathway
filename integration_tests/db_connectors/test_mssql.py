@@ -5,6 +5,8 @@ import json
 import multiprocessing
 import pathlib
 import random
+import socket
+import struct
 import threading
 import time
 import traceback
@@ -727,6 +729,58 @@ def test_mssql_cdc_read_inserts(mssql, tmp_path):
         assert "Charlie" in names
     finally:
         _stop_mssql_cdc_streaming_reader(proc)
+
+
+def test_mssql_streaming_recovers_when_initial_connection_is_reset(
+    tcp_port, mssql, tmp_path
+):
+    """A transient connection failure during initialization is retried."""
+
+    class ResetFirstConnectionProxy(TcpBlackholeProxy):
+        def __init__(self):
+            super().__init__(tcp_port, MSSQL_DB_HOST, MSSQL_DB_PORT)
+            self.reset_first = threading.Event()
+
+        def run(self):
+            conn, _ = self.listener.accept()
+            conn.setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+            )
+            conn.close()
+            self.reset_first.set()
+            super().run()
+
+    table_name = mssql.random_table_name()
+    mssql.execute_sql(
+        f"CREATE TABLE {table_name} (id INT PRIMARY KEY, name NVARCHAR(100) NOT NULL)"
+    )
+    mssql.enable_cdc(table_name)
+    mssql.insert_row(table_name, {"id": 1, "name": "Alice"})
+
+    class TestSchema(pw.Schema):
+        id: int = pw.column_definition(primary_key=True)
+        name: str
+
+    proxy = ResetFirstConnectionProxy()
+    proxy.start()
+    connection_string = (
+        f"Server=tcp:127.0.0.1,{tcp_port};Database={MSSQL_DB_NAME};"
+        f"User Id={MSSQL_DB_USER};Password={MSSQL_DB_PASSWORD};"
+        "TrustServerCertificate=true"
+    )
+    output_path = tmp_path / "cdc_retry_output.jsonl"
+    proc = _start_mssql_cdc_streaming_reader(
+        table_name, TestSchema, output_path, connection_string
+    )
+    try:
+        assert proxy.reset_first.wait(timeout=30), "reader did not connect to proxy"
+        wait_result_with_checker(
+            FileLinesNumberChecker(output_path, 1), timeout_sec=60, target=None
+        )
+        assert json.loads(output_path.read_text().splitlines()[0])["name"] == "Alice"
+    finally:
+        _stop_mssql_cdc_streaming_reader(proc)
+        proxy.close()
 
 
 def test_mssql_streaming_recovers_after_stalled_connections(tcp_port, mssql, tmp_path):
