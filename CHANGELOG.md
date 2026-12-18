@@ -5,6 +5,9 @@ All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
+### Fixed
+- `pw.xpacks.llm.document_store.DocumentStore.inputs_query` with `return_status=True` now reports each document's own `_indexing_status` when `metadata_filter` or `filepath_globpattern` is set. Previously the filtered documents could be paired with the statuses of other documents, so, for example, a file that was never indexed could be reported as `INDEXED`. This affected the `/v1/inputs` and `/v2/list_documents` endpoints and `RAGClient.list_documents` when used with filters.
+
 ## [0.35.0] - 2026-12-16
 
 ### Added
