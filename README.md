@@ -287,16 +287,16 @@ The [connector benchmarks](https://github.com/pathwaycom/pathway-benchmarks/tree
 
 | Output connector | Rows | Peak throughput | Workers |
 |---|---:|---:|---:|
-| [QuestDB](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/questdb-bulk-write) | 20 M | ≈ 2 116 000 rows/s | 8 |
-| [ClickHouse](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/clickhouse-bulk-write) | 20 M | ≈ 1 619 000 rows/s | 8 |
-| [PostgreSQL](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/postgres-bulk-write) | 20 M | ≈ 1 394 000 rows/s | 8 |
-| [RabbitMQ](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/rabbitmq-bulk-write) (streams) | 20 M | ≈ 1 011 000 rows/s | 8 |
-| [Apache Pulsar](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/pulsar-bulk-write) | 20 M | ≈ 622 000 rows/s | 8 |
+| [QuestDB](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/questdb-bulk-write) | 20 M | ≈ 2 304 000 rows/s | 8 |
+| [PostgreSQL](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/postgres-bulk-write) | 20 M | ≈ 2 055 000 rows/s | 4 |
+| [ClickHouse](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/clickhouse-bulk-write) | 20 M | ≈ 1 742 000 rows/s | 8 |
+| [RabbitMQ](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/rabbitmq-bulk-write) (streams) | 20 M | ≈ 1 301 000 rows/s | 4 |
+| [Apache Pulsar](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/pulsar-bulk-write) | 20 M | ≈ 787 000 rows/s | 8 |
+| [SQL Server](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/mssql-bulk-write) | 20 M | ≈ 343 000 rows/s | 8 |
+| [MySQL](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/mysql-bulk-write) | 20 M | ≈ 317 000 rows/s | 4 |
 | [SQLite](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/sqlite-bulk-write) | 20 M | ≈ 305 000 rows/s | 1 |
-| [SQL Server](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/mssql-bulk-write) | 3 M | ≈ 294 000 rows/s | 8 |
-| [MySQL](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/mysql-bulk-write) | 5 M | ≈ 279 000 rows/s | 8 |
 
-The [Apache Pulsar input connector benchmark](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/pulsar-bulk-read) drains a backlog of 20 M messages at up to ≈ 557 000 rows/s.
+The [Apache Pulsar input connector benchmark](https://github.com/pathwaycom/pathway-benchmarks/tree/main/connectors/pulsar-bulk-read) drains a backlog of 20 M messages at up to ≈ 549 000 rows/s.
 
 ## Documentation and Support<a id="resources"></a>
 
