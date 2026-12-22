@@ -636,15 +636,13 @@ mod tests {
     #[test]
     fn strptime_accepts_z_suffix_as_utc() {
         let with_z = DateTimeUtc::strptime("2025-01-01T00:00:00Z", ISO_FORMAT).unwrap();
-        let with_offset =
-            DateTimeUtc::strptime("2025-01-01T00:00:00+00:00", ISO_FORMAT).unwrap();
+        let with_offset = DateTimeUtc::strptime("2025-01-01T00:00:00+00:00", ISO_FORMAT).unwrap();
         assert_eq!(with_z, with_offset);
     }
 
     #[test]
     fn strptime_accepts_z_suffix_with_nanoseconds() {
-        let with_z =
-            DateTimeUtc::strptime("2025-01-01T00:00:00.000000016Z", ISO_FORMAT).unwrap();
+        let with_z = DateTimeUtc::strptime("2025-01-01T00:00:00.000000016Z", ISO_FORMAT).unwrap();
         let with_offset =
             DateTimeUtc::strptime("2025-01-01T00:00:00.000000016+00:00", ISO_FORMAT).unwrap();
         assert_eq!(with_z, with_offset);
@@ -652,8 +650,8 @@ mod tests {
 
     #[test]
     fn strptime_still_normalizes_nonzero_offsets() {
-        let ist = DateTimeUtc::strptime("2025-01-01T05:30:00+05:30", ISO_FORMAT).unwrap();
+        let offset = DateTimeUtc::strptime("2025-01-01T05:30:00+05:30", ISO_FORMAT).unwrap();
         let utc = DateTimeUtc::strptime("2025-01-01T00:00:00Z", ISO_FORMAT).unwrap();
-        assert_eq!(ist, utc);
+        assert_eq!(offset, utc);
     }
 }

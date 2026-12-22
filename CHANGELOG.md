@@ -5,6 +5,9 @@ All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
+### Fixed
+- `pw.DateTimeUtc` values written with the ISO 8601 `Z` suffix, for example `2025-01-01T00:00:00Z`, are now accepted when reading CSV, JSON and other text formats, instead of being dropped with a parse error. They parse as UTC, the same as the equivalent `+00:00` offset.
+
 ## [0.35.0] - 2026-12-16
 
 ### Added
