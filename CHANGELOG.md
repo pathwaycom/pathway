@@ -7,12 +7,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 - `pw.column_definition` accepts a `format` parameter for `pw.DateTimeNaive` and `pw.DateTimeUtc` columns: connectors that read CSV or JSON data (such as `pw.io.csv.read`, `pw.io.jsonlines.read`, `pw.io.fs.read` or `pw.io.kafka.read`) parse the column from strings in this format instead of the default `2024-02-29T13:07:03.25` form, and the Python connector accepts strings in this format in addition to `datetime` values. The format uses the directives of `datetime.strptime` (`%a`, `%A`, `%b`, `%B`, `%d`, `%f`, `%G`, `%H`, `%I`, `%j`, `%m`, `%M`, `%p`, `%S`, `%u`, `%U`, `%V`, `%w`, `%W`, `%y`, `%Y`, `%z`, `%%`), and an accepted value is read as the same date and time as `datetime.strptime` reads it. A `pw.DateTimeUtc` column needs a format with `%z`, a `pw.DateTimeNaive` column one without it; invalid formats are rejected when the schema is defined, and connectors that do not read the column from strings (such as SQLite, PostgreSQL, Debezium, Delta Lake or Iceberg) reject a schema with a format.
+- `pw.io.postgres.read` accepts `replication_slot_name`: in `"streaming"` mode, it streams the changes from a logical replication slot you create and manage, instead of a temporary slot of its own. With such a slot the connector supports persistence: a restarted pipeline continues from the persisted position in the write-ahead log instead of reading the whole table again.
 
 ### Changed
 - `pw.io.fs.read` and the other filesystem readers (`pw.io.csv.read`, `pw.io.jsonlines.read`, `pw.io.plaintext.read`) in streaming mode no longer miss changes to a file that is replaced with `mv`/`rename`, or rewritten within the same second, while keeping its size and modification time. As a result, a newly written file may appear up to about a second later, and a file that keeps changing is reread at least every five seconds.
 
 ### Fixed
 - CSV inputs accept timestamps ending in `Z` or `z` for columns declared as `DateTimeUtc`.
+- `pw.io.postgres.read` in `"streaming"` mode no longer keeps PostgreSQL from recycling the write-ahead log while the table is idle and other tables of the database are written.
+- `pw.io.postgres.read` in `"streaming"` mode keeps the row when an `UPDATE` of a table with `REPLICA IDENTITY FULL` leaves its primary key unchanged.
 
 ## [0.35.0] - 2026-12-16
 

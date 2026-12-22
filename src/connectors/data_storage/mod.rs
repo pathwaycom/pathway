@@ -759,6 +759,21 @@ pub trait Reader {
                         result.advance_offset(offset_key.clone(), other_value.clone());
                     }
                     (
+                        OffsetValue::PostgresWalPosition {
+                            lsn: offset_lsn,
+                            entries_read: offset_entries_read,
+                        },
+                        OffsetValue::PostgresWalPosition {
+                            lsn: other_lsn,
+                            entries_read: other_entries_read,
+                        },
+                    ) => {
+                        // Both components only grow while the reader runs.
+                        if (other_lsn, other_entries_read) > (offset_lsn, offset_entries_read) {
+                            result.advance_offset(offset_key.clone(), other_value.clone());
+                        }
+                    }
+                    (
                         OffsetValue::PollingWatermark {
                             entries_read: offset_entries_read,
                             ..

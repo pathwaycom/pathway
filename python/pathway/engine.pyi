@@ -933,7 +933,6 @@ class PsqlReplicationSettings:
         connection_string: str,
         publication_name: str,
         replication_slot_name: str | None,
-        snapshot_name: str | None,
     ) -> None: ...
 
 class DataStorage:

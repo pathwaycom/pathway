@@ -5610,7 +5610,6 @@ pub struct PsqlReplicationSettings {
     connection_string: String,
     publication_name: String,
     replication_slot_name: Option<String>,
-    snapshot_name: Option<String>,
 }
 
 #[pymethods]
@@ -5620,19 +5619,16 @@ impl PsqlReplicationSettings {
         connection_string,
         publication_name,
         replication_slot_name,
-        snapshot_name,
     ))]
     fn new(
         connection_string: String,
         publication_name: String,
         replication_slot_name: Option<String>,
-        snapshot_name: Option<String>,
     ) -> Self {
         Self {
             connection_string,
             publication_name,
             replication_slot_name,
-            snapshot_name,
         }
     }
 }
@@ -8104,7 +8100,6 @@ impl DataStorage {
                 connection_string: outer.connection_string,
                 publication_name: outer.publication_name,
                 replication_slot_name: outer.replication_slot_name,
-                snapshot_name: outer.snapshot_name,
             });
 
         let is_append_only = properties
