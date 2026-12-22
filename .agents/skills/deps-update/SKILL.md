@@ -268,9 +268,11 @@ Run in this order and fix everything before moving on:
 ### The real Jenkins job (IoT-Pathway only)
 
 Passing locally is not the end: the change must also pass the
-`Pathway-IntegrationTest` job in Jenkins. That job runs on a pushed branch,
-while `CLAUDE.md` forbids committing on your own. So once local verification
-is green, **ask the user** how to proceed:
+`Pathway-IntegrationTest` job in Jenkins. That job runs on a pushed branch.
+When the invocation itself already authorizes commits, pushes and Jenkins
+runs — a scheduled run whose instructions grant this — follow those
+instructions and do not ask. Otherwise, once local verification is green,
+**ask the user** how to proceed:
 
 - **The user commits and pushes** — print a suggested branch name and commit
   message, and the exact steps to trigger the Jenkins job for that branch, and
@@ -281,7 +283,12 @@ is green, **ask the user** how to proceed:
   fix and re-run on failures as described below. Do not open or merge a PR
   unless asked.
 
-Do not choose for the user; this decision is theirs every run.
+Do not choose for the user; unless the invocation authorizes it, this
+decision is theirs every run.
+
+Name the branch `deps-update/YYYY-MM-DD/<description>`: the date of the run
+in Europe/Paris and a short lowercase kebab-case summary of the main change,
+e.g. `deps-update/2026-12-23/rust-1-93-tokio-openssl`.
 
 #### Acceptance rule and re-runs
 
@@ -313,7 +320,9 @@ result) and every earlier run with its failures.
 ## Phase 5 — Report
 
 Print the report directly in the conversation for the user who invoked the
-skill — not to a file and not as an artifact. Structure:
+skill — not to a file and not as an artifact — unless the invocation names
+another destination (a scheduled run puts it into the PR description and its
+own end-of-run message). Structure:
 
 1. **Rust toolchain**: old → new, every file changed, places found but
    intentionally left unchanged, lint fixes made (briefly, by kind).
@@ -341,4 +350,4 @@ skill — not to a file and not as an artifact. Structure:
   experimental projects, `third_party/`, vendored forks, example
   requirements).
 - Do not commit, push, or trigger Jenkins without the user's answer from
-  Phase 4.
+  Phase 4, unless the invocation itself authorizes it.
