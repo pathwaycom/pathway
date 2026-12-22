@@ -790,7 +790,12 @@ fn parse_str_with_type(raw_value: &str, type_: &Type) -> Result<Value, DynError>
             Ok(value)
         }
         Type::DateTimeUtc => {
-            let dt = DateTimeUtc::strptime(raw_value, "%Y-%m-%dT%H:%M:%S%.f%z")?;
+            let timestamp = raw_value
+                .strip_suffix(['Z', 'z'])
+                .map_or(Cow::Borrowed(raw_value), |prefix| {
+                    Cow::Owned(format!("{prefix}+00:00"))
+                });
+            let dt = DateTimeUtc::strptime(&timestamp, "%Y-%m-%dT%H:%M:%S%.f%z")?;
             Ok(dt.into())
         }
         Type::DateTimeNaive => {

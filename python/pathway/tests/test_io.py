@@ -3942,6 +3942,38 @@ def test_csv_escaping(tmp_path: pathlib.Path):
     assert set(result["data"]) == {test_text}
 
 
+def test_csv_preserves_utc_timestamps_with_z_suffix(tmp_path: pathlib.Path):
+    input_path = tmp_path / "input.csv"
+    output_path = tmp_path / "output.csv"
+    input_path.write_text(
+        "invoice_id,issued\n"
+        "00041,2025-01-01T00:00:00Z\n"
+        "00042,2025-01-01T00:00:00.000000016Z\n"
+        "00043,2025-01-01T00:00:00.000000016z\n"
+        "00044,2025-01-01T00:00:00.000000016+00:00\n"
+        "00045,2025-01-01T05:30:00+0530\n",
+        encoding="utf-8",
+    )
+
+    class InputSchema(pw.Schema):
+        invoice_id: str = pw.column_definition(primary_key=True)
+        issued: pw.DateTimeUtc
+
+    table = pw.io.csv.read(input_path, schema=InputSchema, mode="static")
+    pw.io.csv.write(table, output_path)
+    run_all()
+
+    result = pd.read_csv(output_path, dtype={"invoice_id": str})
+    assert len(result) == 5
+    assert dict(zip(result["invoice_id"], result["issued"], strict=True)) == {
+        "00041": "2025-01-01T00:00:00.000000000+0000",
+        "00042": "2025-01-01T00:00:00.000000016+0000",
+        "00043": "2025-01-01T00:00:00.000000016+0000",
+        "00044": "2025-01-01T00:00:00.000000016+0000",
+        "00045": "2025-01-01T00:00:00.000000000+0000",
+    }
+
+
 def test_json_csv_serialization(tmp_path: pathlib.Path):
     input_path = tmp_path / "input.jsonl"
     output_path = tmp_path / "output.csv"
