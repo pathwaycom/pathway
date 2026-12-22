@@ -392,6 +392,8 @@ def _form_value_fields(schema: type[schema.Schema]) -> list[api.ValueField]:
             value_field.set_default(default)
         if item is not None and item.json_schema is not None:
             value_field.set_json_schema(json.dumps(item.json_schema))
+        if item is not None and item.format is not None:
+            value_field.set_format(item.format)
         result.append(value_field)
 
     return result

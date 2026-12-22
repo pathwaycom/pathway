@@ -39,8 +39,10 @@ pub use expression::{
     StringExpression,
 };
 
+pub mod datetime_format;
 pub mod progress_reporter;
 pub mod time;
+pub use datetime_format::DateTimeFormat;
 pub use time::{DateTimeNaive, DateTimeUtc, Duration};
 
 pub mod frontier;

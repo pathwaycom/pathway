@@ -5,6 +5,9 @@ All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
+### Added
+- `pw.column_definition` accepts a `format` parameter for `pw.DateTimeNaive` and `pw.DateTimeUtc` columns: connectors that read CSV or JSON data (such as `pw.io.csv.read`, `pw.io.jsonlines.read`, `pw.io.fs.read` or `pw.io.kafka.read`) parse the column from strings in this format instead of the default `2024-02-29T13:07:03.25` form, and the Python connector accepts strings in this format in addition to `datetime` values. The format uses the directives of `datetime.strptime` (`%a`, `%A`, `%b`, `%B`, `%d`, `%f`, `%G`, `%H`, `%I`, `%j`, `%m`, `%M`, `%p`, `%S`, `%u`, `%U`, `%V`, `%w`, `%W`, `%y`, `%Y`, `%z`, `%%`), and an accepted value is read as the same date and time as `datetime.strptime` reads it. A `pw.DateTimeUtc` column needs a format with `%z`, a `pw.DateTimeNaive` column one without it; invalid formats are rejected when the schema is defined, and connectors that do not read the column from strings (such as SQLite, PostgreSQL, Debezium, Delta Lake or Iceberg) reject a schema with a format.
+
 ### Fixed
 - CSV inputs accept timestamps ending in `Z` or `z` for columns declared as `DateTimeUtc`.
 

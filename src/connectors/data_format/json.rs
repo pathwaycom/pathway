@@ -13,7 +13,7 @@ use crate::connectors::ReaderContext::{
 use crate::connectors::{DataEventType, ReaderContext, SessionType};
 use crate::connectors::{SPECIAL_FIELD_DIFF, SPECIAL_FIELD_TIME};
 use crate::engine::error::DynResult;
-use crate::engine::{Result, Timestamp, Type, Value};
+use crate::engine::{DateTimeFormat, Result, Timestamp, Type, Value};
 use crate::python_api::ValueField;
 
 use schema_registry_converter::blocking::json::JsonDecoder as RegistryJsonDecoder;
@@ -381,6 +381,7 @@ struct FastFieldSpec {
     types: Vec<Type>,
     defaults: Vec<Option<Value>>,
     json_schemas: Vec<Option<super::json_schema::JsonSchema>>,
+    formats: Vec<Option<DateTimeFormat>>,
 }
 
 impl FastFieldSpec {
@@ -412,6 +413,10 @@ impl FastFieldSpec {
             json_schemas: names
                 .iter()
                 .map(|name| schema.get(name).and_then(|field| field.json_schema.clone()))
+                .collect(),
+            formats: names
+                .iter()
+                .map(|name| schema.get(name).and_then(|field| field.format.clone()))
                 .collect(),
         }
     }
@@ -585,6 +590,7 @@ impl<'de> Visitor<'de> for FastFieldExtractor<'_> {
                         &value,
                         dtype,
                         spec.json_schemas[index].as_ref(),
+                        spec.formats[index].as_ref(),
                         &spec.names[index],
                     ),
                 };

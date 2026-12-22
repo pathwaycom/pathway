@@ -164,10 +164,10 @@ use crate::engine::Config as EngineTelemetryConfig;
 use crate::engine::Timestamp;
 use crate::engine::{
     run_with_new_dataflow_graph, BatchWrapper, ColumnHandle, ColumnPath,
-    ColumnProperties as EngineColumnProperties, DataRow, DateTimeNaive, DateTimeUtc, Duration,
-    ExpressionData, IxKeyPolicy, JoinData, JoinType, Key, KeyImpl, PointerExpression, Reducer,
-    ReducerData, ScopedGraph, TableHandle, TableProperties as EngineTableProperties, Type,
-    UniverseHandle, Value,
+    ColumnProperties as EngineColumnProperties, DataRow, DateTimeFormat, DateTimeNaive,
+    DateTimeUtc, Duration, ExpressionData, IxKeyPolicy, JoinData, JoinType, Key, KeyImpl,
+    PointerExpression, Reducer, ReducerData, ScopedGraph, TableHandle,
+    TableProperties as EngineTableProperties, Type, UniverseHandle, Value,
 };
 use crate::engine::{AnyExpression, Context as EngineContext};
 use crate::engine::{BoolExpression, Error as EngineError};
@@ -6041,6 +6041,7 @@ pub struct ValueField {
     #[pyo3(get)]
     pub metadata: Option<String>,
     pub json_schema: Option<crate::connectors::data_format::json_schema::JsonSchema>,
+    pub format: Option<DateTimeFormat>,
 }
 
 impl ValueField {
@@ -6049,6 +6050,7 @@ impl ValueField {
             type_: self.type_.clone(),
             default: self.default.clone(),
             json_schema: self.json_schema.clone(),
+            format: self.format.clone(),
         }
     }
 }
@@ -6071,6 +6073,7 @@ impl ValueField {
             default: None,
             metadata: None,
             json_schema: None,
+            format: None,
         }
     }
 
@@ -6111,6 +6114,15 @@ impl ValueField {
             });
         }
         self.json_schema = Some(schema);
+        Ok(())
+    }
+
+    fn set_format(&mut self, format: &str) -> PyResult<()> {
+        let format = DateTimeFormat::new(format).map_err(PyValueError::new_err)?;
+        format
+            .check_type(&self.type_)
+            .map_err(PyValueError::new_err)?;
+        self.format = Some(format);
         Ok(())
     }
 }
@@ -6484,6 +6496,19 @@ impl DataStorage {
             self.storage_type.as_ref(),
             "kafka" | "nats" | "mqtt" | "rabbitmq" | "pulsar" | "kinesis"
         )
+    }
+
+    /// Whether a reader of this storage with `data_format` reads date-time
+    /// columns from strings with the `format` given in their schema. Text
+    /// formats parse every value from a string; the python connector gets
+    /// strings only for the columns that have a format. The other readers
+    /// convert values on their own and never look at the format.
+    fn reads_datetime_formats(&self, data_format: &DataFormat) -> bool {
+        match data_format.format_type.as_ref() {
+            "dsv" | "jsonlines" => true,
+            "transparent" => self.storage_type == "python",
+            _ => false,
+        }
     }
 
     #[pyo3(signature = ())]
@@ -7235,7 +7260,19 @@ impl DataStorage {
             ));
         }
 
-        let reader = PythonReaderBuilder::new(subject, data_format.value_fields_type_map(py));
+        let formatted_fields = data_format
+            .value_fields
+            .iter()
+            .filter_map(|field| {
+                let field = field.borrow(py);
+                field.format.is_some().then(|| field.name.clone())
+            })
+            .collect();
+        let reader = PythonReaderBuilder::new(
+            subject,
+            data_format.value_fields_type_map(py),
+            formatted_fields,
+        );
         Ok((Box::new(reader), 1))
     }
 
