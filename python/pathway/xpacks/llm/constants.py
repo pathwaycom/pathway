@@ -1,4 +1,4 @@
-DEFAULT_VISION_MODEL = "gpt-4o-mini"
+DEFAULT_VISION_MODEL = "gpt-6-luna"
 
 OPENAI_EMBEDDERS_MAX_TOKENS: dict = {
     "text-embedding-3-small": 8191,
