@@ -7149,6 +7149,7 @@ impl DataStorage {
             self.path()?,
             &self.object_pattern,
             ShardSelector::new(scope.worker_index(), n_readers),
+            self.mode,
         )
         .map_err(|e| PyIOError::new_err(format!("Failed to initialize Filesystem scanner: {e}")))?;
         let storage = PosixLikeReader::new(

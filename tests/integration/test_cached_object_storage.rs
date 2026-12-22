@@ -37,7 +37,10 @@ fn check_storage_has_object(
     assert_eq!(stored_contents, contents);
     assert_eq!(stored_metadata, *metadata);
     let stored_tag = storage.stored_tag(uri).expect("Tag must be present");
-    assert!(!storage.is_changed(stored_tag, metadata));
+    assert_eq!(
+        storage.is_changed(stored_tag, metadata),
+        metadata.needs_final_read
+    );
     let mut is_uri_found = false;
     for (stored_uri, _) in storage.get_iter() {
         if uri == stored_uri.as_ref() {
@@ -452,5 +455,55 @@ fn test_compression() -> eyre::Result<()> {
         check_storage_doesnt_have_object(&storage, b"b")?;
     };
 
+    Ok(())
+}
+
+#[test]
+fn test_file_recovery_state_follows_checkpoint_version() -> eyre::Result<()> {
+    use pathway_engine::persistence::cached_object_storage::EventsBatch;
+
+    let state = tempdir()?;
+    let mut storage = CachedObjectStorage::new(Box::new(FilesystemKVStorage::new(state.path())?))?;
+    let mut pending = create_mock_storage_metadata();
+    pending.needs_final_read = true;
+    storage.place_object(b"file", b"pending", pending.clone())?;
+    let pending_version = storage.actual_version();
+    let mut settled = pending.clone();
+    settled.needs_final_read = false;
+    storage.place_object(b"file", b"settled", settled.clone())?;
+    let settled_version = storage.actual_version();
+    // Mix a non-filesystem object and a deletion into the same batch.
+    let mut no_inode = settled.clone();
+    no_inode.inode = None;
+    storage.place_object(b"other", b"other", no_inode)?;
+    storage.remove_object(b"other")?;
+    {
+        let accessor = storage.get_external_accessor();
+        let mut accessor = accessor.lock().unwrap();
+        accessor.start_forced_state_upload()?;
+        accessor.wait_for_all_uploads()?;
+    }
+    // Readers of the original batch encoding can still decode the prefix.
+    let backend = FilesystemKVStorage::new(state.path())?;
+    for key in backend.list_keys()? {
+        if key.ends_with(METADATA_EXTENSION) {
+            let _: EventsBatch = bincode::deserialize(&backend.get_value(&key)?)?;
+        }
+    }
+    // Recovery may repack the backend, so use a fresh copy for each checkpoint.
+    for (version, contents, metadata) in [
+        (settled_version, b"settled".as_slice(), &settled),
+        (pending_version, b"pending".as_slice(), &pending),
+    ] {
+        let copy = tempdir()?;
+        for entry in std::fs::read_dir(state.path())? {
+            let entry = entry?;
+            std::fs::copy(entry.path(), copy.path().join(entry.file_name()))?;
+        }
+        let mut restored =
+            CachedObjectStorage::new(Box::new(FilesystemKVStorage::new(copy.path())?))?;
+        restored.start_from_stable_version(version)?;
+        check_storage_has_object(&restored, b"file", contents, metadata)?;
+    }
     Ok(())
 }
