@@ -126,8 +126,13 @@ CI runs `cargo sort --check --check-format` on every manifest outside
 
 - `cargo outdated --root-deps-only` (and without the flag for transitive
   crates), or the crates.io API when the tool is missing.
-- `cargo audit` and `cargo deny check advisories` for known vulnerabilities —
-  these include **transitive** crates.
+- `cargo audit` for known vulnerabilities — it includes **transitive**
+  crates. An advisory is a reason to bump, not a gate: when no compatible
+  fixed release exists (an upstream crate still pins the vulnerable range),
+  skip it, say why in the report, and go on with the other updates.
+- Do not use `cargo deny`. `deny.toml` is an old on-demand configuration that
+  CI does not run and nobody maintains; its license and advisory findings
+  on `develop` are not this skill's to fix, and they never block an update.
 
 ### Decide per crate
 
@@ -165,7 +170,9 @@ Additional rules:
   `iceberg*`; `aws-*`; `reqwest` and its duplicated alias.
 - The vendored forks under `external/` (timely, differential) are out of
   scope.
-- New transitive crates must pass `cargo deny check licenses`.
+- A new transitive crate needs a license compatible with the project's
+  (permissive, such as MIT, Apache-2.0 or BSD); name it in the report when
+  it is anything else.
 
 ### Audit behavior changes of every version that moves
 
@@ -245,7 +252,7 @@ Run in this order and fix everything before moving on:
 
 1. The full `CLAUDE.md` check list (`black`, `flake8`, `mypy`, `typos`,
    `cargo fmt`, `cargo clippy --all-targets`), plus
-   `cargo sort --check --check-format` and `cargo deny check`.
+   `cargo sort --check --check-format`.
 2. All Python unit tests:
    `pytest -v --doctest-modules --pyargs pathway`.
 3. **All** integration test suites — not only those of connectors whose
