@@ -36,6 +36,7 @@ use crate::connectors::data_storage::{
     format_error_chain, CommitPossibility, ConversionError, DeferredAckWorker, SqlQueryTemplate,
     StopSignal, TableContext, TableWriterInitMode, ValuesMap,
 };
+use crate::connectors::exploration::ExploredField;
 use crate::connectors::metadata::PostgresMetadata;
 use crate::connectors::{
     DataEventType, Offset, OffsetKey, OffsetValue, ReadError, ReadResult, Reader, ReaderContext,
@@ -3147,6 +3148,17 @@ pub enum ReplicationError {
         actual_udt: String,
     },
 
+    #[error(
+        "Column {schema}.{table}.{column} has PostgreSQL type '{udt}', which \
+         the connector cannot read; pass an explicit schema that omits this column"
+    )]
+    UnreadableColumnType {
+        schema: String,
+        table: String,
+        column: String,
+        udt: String,
+    },
+
     #[error("
         Primary key mismatch for a non-append-only table {schema}.{table}: expected columns {expected:?}, got {actual:?}
     ")]
@@ -4739,6 +4751,205 @@ fn is_pathway_type_compatible_with_pg_udt(
     }
 }
 
+fn ensure_schema_exists(client: &mut PsqlClient, schema: &str) -> Result<(), ReplicationError> {
+    let schema_rows = client.query("SELECT 1 FROM pg_namespace WHERE nspname = $1", &[&schema])?;
+    if schema_rows.is_empty() {
+        return Err(ReplicationError::ReaderSchemaDoesNotExist {
+            schema: schema.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// The columns of the table's primary key, in the key's order; empty when
+/// the table has none.
+fn select_primary_key(
+    client: &mut PsqlClient,
+    schema: &str,
+    table: &str,
+) -> Result<Vec<String>, ReplicationError> {
+    let pk_query = "
+        SELECT kcu.column_name
+        FROM information_schema.table_constraints tc
+        JOIN information_schema.key_column_usage kcu
+            ON tc.constraint_name = kcu.constraint_name
+        AND tc.table_schema    = kcu.table_schema
+        AND tc.table_name      = kcu.table_name
+        WHERE tc.constraint_type = 'PRIMARY KEY'
+        AND tc.table_schema = $1
+        AND tc.table_name   = $2
+        ORDER BY kcu.ordinal_position
+    ";
+    let pk_rows = client.query(pk_query, &[&schema, &table])?;
+    Ok(pk_rows.iter().map(|r| r.get::<_, String>(0)).collect())
+}
+
+/// A PostgreSQL type as the schema deduction sees it: its name and its
+/// `pg_type.typtype` kind (`b` for base types, `e` for enums, ...), with
+/// any `DOMAIN` already resolved to its base type.
+#[derive(Debug, Clone, Copy)]
+struct CatalogType<'a> {
+    name: &'a str,
+    kind: &'a str,
+}
+
+/// The Pathway type the reader produces for a scalar PostgreSQL type, as
+/// documented in the read-side type conversion table. `None` when the reader
+/// has no mapping for it.
+fn deduced_scalar_type(column_type: CatalogType) -> Option<Type> {
+    if column_type.kind == "e" {
+        // ENUM labels are read as their raw strings.
+        return Some(Type::String);
+    }
+    let type_ = match column_type.name {
+        "bool" => Type::Bool,
+        "int2" | "int4" | "int8" | "oid" => Type::Int,
+        "float4" | "float8" | "numeric" => Type::Float,
+        "text" | "varchar" | "bpchar" | "name" | "uuid" | "inet" | "cidr" | "macaddr"
+        | "macaddr8" | "geometry" | "geography" | "citext" | "ltree" | "lquery" | "ltxtquery" => {
+            Type::String
+        }
+        "bytea" => Type::Bytes,
+        "json" | "jsonb" => Type::Json,
+        "timestamp" | "date" => Type::DateTimeNaive,
+        "timestamptz" => Type::DateTimeUtc,
+        "time" | "timetz" | "interval" => Type::Duration,
+        "vector" | "halfvec" => Type::Array(Some(1), Type::Float.into()),
+        _ => return None,
+    };
+    Some(type_)
+}
+
+/// The Pathway type deduced for a column. `element` is the element type when
+/// the column is an array, and `ndims` the number of dimensions the column
+/// was declared with. PostgreSQL doesn't enforce the declared dimensions, but
+/// they are the best available guess: a multidimensional array is read as
+/// nested lists. Array elements may always be `NULL`.
+///
+/// A type the reader is known to reject is an error. Any other type without
+/// a mapping (e.g. one coming from an extension) is deduced as `Any`, so
+/// that a single exotic column doesn't prevent the deduction.
+fn deduced_column_type(
+    column_type: CatalogType,
+    element: Option<CatalogType>,
+    ndims: i32,
+    nullable: bool,
+) -> Result<Type, ()> {
+    let deduced = if let Some(element) = element {
+        if KNOWN_UNSUPPORTED_PG_UDTS.contains(&element.name) {
+            return Err(());
+        }
+        deduced_scalar_type(element).map(|element_type| {
+            let mut type_ = Type::List(Type::Optional(element_type.into()).into());
+            for _ in 1..ndims.max(1) {
+                type_ = Type::List(type_.into());
+            }
+            type_
+        })
+    } else {
+        if KNOWN_UNSUPPORTED_PG_UDTS.contains(&column_type.name) {
+            return Err(());
+        }
+        deduced_scalar_type(column_type)
+    };
+    Ok(match deduced {
+        Some(type_) if nullable => Type::Optional(type_.into()),
+        Some(type_) => type_,
+        None => Type::Any,
+    })
+}
+
+/// Deduces the columns of a table from the PostgreSQL catalog: the
+/// PostgreSQL half of `schema=None` in `pw.io.postgres.read`. The types
+/// follow the reader's own type conversion, so the deduced schema is exactly
+/// what the reader can parse; the columns of the table's primary key are
+/// marked as such.
+pub fn explore_schema(
+    client: &mut PsqlClient,
+    schema_name: &str,
+    table_name: &str,
+) -> Result<Vec<ExploredField>, ReplicationError> {
+    ensure_schema_exists(client, schema_name)?;
+    // `pg_catalog` rather than `information_schema`: the latter has neither
+    // the type kinds (needed for enums), nor the element types of arrays,
+    // nor the declared array dimensions. A DOMAIN is replaced by its base
+    // type, which is what the reader receives on the wire. Every column is
+    // cast to a fixed type: the catalog column types differ between the
+    // PostgreSQL versions (e.g. `attndims` is `int2` since PostgreSQL 16).
+    let columns_query = "
+        SELECT
+            a.attname::text,
+            t.typname::text,
+            t.typtype::text,
+            e.typname::text,
+            e.typtype::text,
+            NOT (a.attnotnull OR (d.typtype = 'd' AND d.typnotnull)),
+            a.attndims::int4
+        FROM pg_catalog.pg_attribute a
+        JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_catalog.pg_type d ON d.oid = a.atttypid
+        JOIN pg_catalog.pg_type t
+            ON t.oid = CASE WHEN d.typtype = 'd' THEN d.typbasetype ELSE d.oid END
+        LEFT JOIN pg_catalog.pg_type e ON t.typcategory = 'A' AND e.oid = t.typelem
+        WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped
+        ORDER BY a.attnum
+    ";
+    let rows = client.query(columns_query, &[&schema_name, &table_name])?;
+    if rows.is_empty() {
+        return Err(ReplicationError::ReaderTableDoesNotExist {
+            schema: schema_name.to_string(),
+            table: table_name.to_string(),
+        });
+    }
+    let primary_key: HashSet<String> = select_primary_key(client, schema_name, table_name)?
+        .into_iter()
+        .collect();
+    if primary_key.is_empty() {
+        warn!(
+            "Table {schema_name}.{table_name} has no primary key, so the rows read from it \
+             get autogenerated ids"
+        );
+    }
+
+    let mut fields = Vec::with_capacity(rows.len());
+    let mut untyped_columns = Vec::new();
+    for row in &rows {
+        let name: String = row.get(0);
+        let column_type = CatalogType {
+            name: row.get(1),
+            kind: row.get(2),
+        };
+        let element = row
+            .get::<_, Option<&str>>(3)
+            .zip(row.get::<_, Option<&str>>(4))
+            .map(|(name, kind)| CatalogType { name, kind });
+        let type_ =
+            deduced_column_type(column_type, element, row.get(6), row.get(5)).map_err(|()| {
+                ReplicationError::UnreadableColumnType {
+                    schema: schema_name.to_string(),
+                    table: table_name.to_string(),
+                    column: name.clone(),
+                    udt: column_type.name.to_string(),
+                }
+            })?;
+        if type_ == Type::Any {
+            untyped_columns.push(format!("{name} ({})", column_type.name));
+        }
+        let mut field = ExploredField::new(name, type_);
+        field.primary_key = primary_key.contains(&field.name);
+        fields.push(field);
+    }
+    if !untyped_columns.is_empty() {
+        warn!(
+            "The PostgreSQL types of the columns {} of {schema_name}.{table_name} have no \
+             Pathway counterpart, so these columns are deduced as Any",
+            untyped_columns.join(", ")
+        );
+    }
+    Ok(fields)
+}
+
 impl PsqlReader {
     #[allow(clippy::too_many_lines)]
     pub fn new(
@@ -4964,15 +5175,7 @@ impl PsqlReader {
         // surfaces as a misleading "Fields not found" (the columns
         // query returns an empty set regardless of whether the table
         // exists or the schema does).
-        let schema_rows = client.query(
-            "SELECT 1 FROM pg_namespace WHERE nspname = $1",
-            &[&table_ctx.schema_name],
-        )?;
-        if schema_rows.is_empty() {
-            return Err(ReplicationError::ReaderSchemaDoesNotExist {
-                schema: table_ctx.schema_name.clone(),
-            });
-        }
+        ensure_schema_exists(client, &table_ctx.schema_name)?;
         let columns_query = "
             SELECT column_name, udt_name
             FROM information_schema.columns
@@ -5035,21 +5238,8 @@ impl PsqlReader {
         }
 
         if !is_append_only {
-            let pk_query = "
-                SELECT kcu.column_name
-                FROM information_schema.table_constraints tc
-                JOIN information_schema.key_column_usage kcu
-                    ON tc.constraint_name = kcu.constraint_name
-                AND tc.table_schema    = kcu.table_schema
-                AND tc.table_name      = kcu.table_name
-                WHERE tc.constraint_type = 'PRIMARY KEY'
-                AND tc.table_schema = $1
-                AND tc.table_name   = $2
-                ORDER BY kcu.ordinal_position
-            ";
-            let pk_rows =
-                client.query(pk_query, &[&table_ctx.schema_name, &table_ctx.table_name])?;
-            let actual_pk: Vec<String> = pk_rows.iter().map(|r| r.get::<_, String>(0)).collect();
+            let actual_pk =
+                select_primary_key(client, &table_ctx.schema_name, &table_ctx.table_name)?;
 
             if actual_pk.is_empty() {
                 return Err(ReplicationError::NoPrimaryKey {
@@ -5686,6 +5876,107 @@ mod tests {
         assert!(PsqlReader::precise_array(value.clone(), Some(&2), &Type::Int).is_ok());
         for rank in [0, 1, 3] {
             assert!(PsqlReader::precise_array(value.clone(), Some(&rank), &Type::Int).is_err());
+        }
+    }
+
+    mod schema_deduction {
+        use super::super::{deduced_column_type, CatalogType};
+        use super::Type;
+
+        fn base(name: &str) -> CatalogType<'_> {
+            CatalogType { name, kind: "b" }
+        }
+
+        fn deduce(name: &str, nullable: bool) -> Result<Type, ()> {
+            deduced_column_type(base(name), None, 0, nullable)
+        }
+
+        #[test]
+        fn scalar_types_follow_the_reader_conversion() {
+            let cases = [
+                ("bool", Type::Bool),
+                ("int2", Type::Int),
+                ("int4", Type::Int),
+                ("int8", Type::Int),
+                ("oid", Type::Int),
+                ("float4", Type::Float),
+                ("float8", Type::Float),
+                ("numeric", Type::Float),
+                ("text", Type::String),
+                ("varchar", Type::String),
+                ("bpchar", Type::String),
+                ("uuid", Type::String),
+                ("inet", Type::String),
+                ("macaddr8", Type::String),
+                ("geometry", Type::String),
+                ("bytea", Type::Bytes),
+                ("jsonb", Type::Json),
+                ("timestamp", Type::DateTimeNaive),
+                ("date", Type::DateTimeNaive),
+                ("timestamptz", Type::DateTimeUtc),
+                ("time", Type::Duration),
+                ("timetz", Type::Duration),
+                ("interval", Type::Duration),
+                ("vector", Type::Array(Some(1), Type::Float.into())),
+            ];
+            for (name, expected) in cases {
+                assert_eq!(deduce(name, false), Ok(expected.clone()), "{name}");
+                assert_eq!(
+                    deduce(name, true),
+                    Ok(Type::Optional(expected.into())),
+                    "nullable {name}"
+                );
+            }
+        }
+
+        #[test]
+        fn enums_are_deduced_as_strings() {
+            let mood = CatalogType {
+                name: "mood",
+                kind: "e",
+            };
+            assert_eq!(deduced_column_type(mood, None, 0, false), Ok(Type::String));
+            assert_eq!(
+                deduced_column_type(base("_mood"), Some(mood), 1, false),
+                Ok(Type::List(Type::Optional(Type::String.into()).into()))
+            );
+        }
+
+        #[test]
+        fn arrays_nest_lists_by_the_declared_dimensions() {
+            let elements = Type::Optional(Type::Int.into());
+            let one_dim = Type::List(elements.into());
+            // Arrays created e.g. by CREATE TABLE AS have no declared
+            // dimensions: they are read as one-dimensional.
+            for ndims in [0, 1] {
+                assert_eq!(
+                    deduced_column_type(base("_int4"), Some(base("int4")), ndims, false),
+                    Ok(one_dim.clone())
+                );
+            }
+            assert_eq!(
+                deduced_column_type(base("_int4"), Some(base("int4")), 2, true),
+                Ok(Type::Optional(Type::List(one_dim.into()).into()))
+            );
+        }
+
+        #[test]
+        fn types_the_reader_rejects_fail_the_deduction() {
+            assert_eq!(deduce("money", true), Err(()));
+            assert_eq!(
+                deduced_column_type(base("_money"), Some(base("money")), 1, true),
+                Err(())
+            );
+        }
+
+        #[test]
+        fn types_without_a_mapping_are_deduced_as_any() {
+            // Not wrapped in Optional even when nullable: Any covers None.
+            assert_eq!(deduce("hstore", true), Ok(Type::Any));
+            assert_eq!(
+                deduced_column_type(base("_hstore"), Some(base("hstore")), 1, false),
+                Ok(Type::Any)
+            );
         }
     }
 }

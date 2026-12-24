@@ -23,6 +23,7 @@ from pathway.internals.api import (
 from pathway.internals.column_path import ColumnPath
 from pathway.internals.dtype import DType
 from pathway.internals.monitoring import StatsMonitor
+from pathway.internals.schema import Schema
 
 _T = TypeVarTuple("_T")
 
@@ -1248,8 +1249,10 @@ def check_entitlements(
 ): ...
 def explore_schema(
     data_storage: DataStorage,
+    *,
+    source_description: str,
     format: str | None = None,
-) -> list[tuple[str, str, bool, Value | None, str | None, str | None]]: ...
+) -> type[Schema]: ...
 def deserialize(data: bytes) -> Value: ...
 def serialize(value: Value | PyObjectWrapper[Any]) -> bytes: ...
 def value_to_json(value: Value) -> str: ...

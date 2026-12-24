@@ -2950,15 +2950,15 @@ def test_pulsar_avro_reads_nested_decimals_and_union_strings(pulsar_context, tmp
 
 def test_pulsar_schema_deduction_rejects_reserved_column_names(pulsar_context):
     """A registry schema whose field is named after a reserved Pathway column
-    (`id` resolves to the row key and would silently shadow the field) must
-    fail the deduction loudly, with advice that is actually actionable —
-    the deduction cannot rename fields."""
+    (`_metadata` is claimed by the connector metadata) must fail the
+    deduction loudly, with advice that is actually actionable — the
+    deduction cannot rename fields."""
     schema_definition = {
         "type": "record",
         "name": "Row",
         "namespace": "reserved",
         "fields": [
-            {"name": "id", "type": "string"},
+            {"name": "_metadata", "type": "string"},
             {"name": "value", "type": "long"},
         ],
     }
