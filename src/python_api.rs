@@ -9918,6 +9918,25 @@ fn explore_schema(
             })
             .map_err(|e| deduction_error(&e))?
         }
+        "mysql" => {
+            let opts = MysqlOpts::from_url(data_storage.connection_string()?).map_err(|e| {
+                PyValueError::new_err(format!("Invalid MySQL connection string: {e}"))
+            })?;
+            let table_name = data_storage.table_name()?;
+            py.detach(|| crate::connectors::data_storage::mysql::explore_schema(opts, table_name))
+                .map_err(|e| deduction_error(&e))?
+        }
+        "deltalake" => {
+            let path = data_storage.path()?;
+            let storage_options = data_storage.delta_storage_options()?;
+            py.detach(|| {
+                crate::connectors::data_storage::data_lake::delta::explore_schema(
+                    path,
+                    &storage_options,
+                )
+            })
+            .map_err(|e| deduction_error(&e))?
+        }
         other => {
             return Err(PyValueError::new_err(format!(
                 "schema deduction is not supported for the {other:?} data storage"

@@ -31,6 +31,7 @@ use crate::connectors::data_format::{NDARRAY_ELEMENTS_FIELD_NAME, NDARRAY_SHAPE_
 use crate::connectors::data_storage::data_lake::buffering::PayloadType;
 use crate::connectors::data_storage::ConversionError;
 use crate::connectors::data_storage::ValuesMap;
+use crate::connectors::exploration::ExploredField;
 use crate::connectors::{WriteError, SPECIAL_FIELD_DIFF, SPECIAL_FIELD_TIME};
 use crate::engine::error::{limit_length, STANDARD_OBJECT_LENGTH_LIMIT};
 use crate::engine::{
@@ -59,6 +60,93 @@ const SPECIAL_OUTPUT_FIELDS: [(&str, Type); 2] = [
 ];
 const SNAPSHOT_OUTPUT_FIELDS: [(&str, Type); 1] = [(SPECIAL_FIELD_ID, Type::Pointer)];
 const PATHWAY_COLUMN_META_FIELD: &str = "pathway.column.metadata";
+
+/// Reads back the engine type from the dtype dictionary that
+/// `pathway.internals.dtype.DType.to_dict` produces and the lake writers store
+/// in the Pathway column metadata. `None` for an entry this engine doesn't
+/// know (e.g. written by a newer version).
+fn type_from_dtype_dict(dtype: &serde_json::Value) -> Option<Type> {
+    let wrapped = || type_from_dtype_dict(dtype.get("wrapped")?);
+    let type_ = match dtype.get("type")?.as_str()? {
+        "ANY" | "NONE" => Type::Any,
+        "BOOL" => Type::Bool,
+        "INT" => Type::Int,
+        "FLOAT" => Type::Float,
+        "STR" => Type::String,
+        "BYTES" => Type::Bytes,
+        "POINTER" => Type::Pointer,
+        "Json" => Type::Json,
+        "DATE_TIME_NAIVE" => Type::DateTimeNaive,
+        "DATE_TIME_UTC" => Type::DateTimeUtc,
+        "DURATION" => Type::Duration,
+        "PY_OBJECT_WRAPPER" => Type::PyObjectWrapper,
+        "OPTIONAL" => Type::Optional(wrapped()?.into()),
+        "LIST" => Type::List(wrapped()?.into()),
+        "FUTURE" => Type::Future(wrapped()?.into()),
+        "ARRAY" => {
+            let n_dim = match dtype.get("n_dim") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(n_dim) => Some(usize::try_from(n_dim.as_u64()?).ok()?),
+            };
+            Type::Array(n_dim, wrapped()?.into())
+        }
+        "TUPLE" => Type::Tuple(
+            dtype
+                .get("wrapped")?
+                .as_array()?
+                .iter()
+                .map(type_from_dtype_dict)
+                .collect::<Option<Vec<_>>>()?
+                .into(),
+        ),
+        _ => return None,
+    };
+    Some(type_)
+}
+
+/// Reads back a column definition from the Pathway column metadata the lake
+/// writers store (`ColumnSchema.to_dict` serialized to JSON): the type, the
+/// primary key flag, the default value and the description.
+fn explored_field_from_pathway_metadata(
+    name: &str,
+    metadata: &str,
+) -> Result<ExploredField, String> {
+    use base64::Engine as _;
+
+    let invalid =
+        |reason: &str| format!("invalid Pathway metadata of the column {name:?}: {reason}");
+    let metadata: serde_json::Value =
+        serde_json::from_str(metadata).map_err(|e| invalid(&e.to_string()))?;
+    let type_ = metadata
+        .get("dtype")
+        .and_then(type_from_dtype_dict)
+        .ok_or_else(|| invalid("unknown dtype"))?;
+    let mut field = ExploredField::new(name, type_);
+    field.primary_key = metadata
+        .get("primary_key")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    field.doc = metadata
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    if let Some(default) = metadata.get("_serialized_default_value") {
+        let bytes = default
+            .as_str()
+            .and_then(|default| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(default)
+                    .ok()
+            })
+            .ok_or_else(|| invalid("malformed default value"))?;
+        field.default = Some(bincode::deserialize(&bytes).map_err(|e| invalid(&e.to_string()))?);
+    }
+    if let Some(json_schema) = metadata.get("_json_schema") {
+        field.json_schema =
+            Some(serde_json::from_value(json_schema.clone()).map_err(|e| invalid(&e.to_string()))?);
+    }
+    Ok(field)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum MaintenanceMode {

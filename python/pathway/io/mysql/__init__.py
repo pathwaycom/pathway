@@ -15,6 +15,7 @@ from pathway.internals.table_io import table_from_datasource
 from pathway.internals.trace import trace_user_frame
 from pathway.io._utils import (
     SNAPSHOT_OUTPUT_TABLE_TYPE,
+    explore_schema,
     init_mode_from_str,
     read_schema,
 )
@@ -25,7 +26,7 @@ from pathway.io._utils import (
 def read(
     connection_string: str,
     table_name: str,
-    schema: type[Schema],
+    schema: type[Schema] | None = None,
     *,
     mode: Literal["static", "streaming"] = "streaming",
     server_id: int | None = None,
@@ -95,7 +96,14 @@ def read(
 for the MySQL database. It must include the database name, e.g.
             ``"mysql://user:password@localhost:3306/mydb"``.
         table_name: Name of the table to read from.
-        schema: Schema of the resulting table.
+        schema: Schema of the resulting table. If omitted, it is deduced from
+            ``information_schema`` when the table is constructed: every column is
+            read, its type follows the type conversion table of the input
+            connector, nullable columns become optional, and the columns of the
+            table's primary key are marked as primary keys. A column of a type the
+            connector cannot read makes the deduction fail. The deduced schema is
+            logged, so it can be copied into the code. Persistence and
+            multi-process runs require an explicit schema.
         mode: ``"streaming"`` (the default) reads a snapshot and then tails the
             binary log for live changes; requires row-based binary logging.
             ``"static"`` reads the full table once as a snapshot, then terminates;
@@ -219,6 +227,22 @@ for the MySQL database. It must include the database name, e.g.
     """
     _check_entitlements("mysql")
 
+    is_streaming = mode == "streaming"
+
+    data_storage = api.DataStorage(
+        storage_type="mysql",
+        connection_string=connection_string,
+        table_name=table_name,
+        mode=(
+            api.ConnectorMode.STREAMING if is_streaming else api.ConnectorMode.STATIC
+        ),
+        mysql_server_id=server_id,
+        deduced_schema=schema is None,
+    )
+    if schema is None:
+        schema = explore_schema(
+            data_storage, source_description=f"the MySQL table {table_name!r}"
+        )
     schema, api_schema = read_schema(schema)
 
     primary_key_columns = schema.primary_key_columns()
@@ -242,17 +266,6 @@ for the MySQL database. It must include the database name, e.g.
             "rows."
         )
 
-    is_streaming = mode == "streaming"
-
-    data_storage = api.DataStorage(
-        storage_type="mysql",
-        connection_string=connection_string,
-        table_name=table_name,
-        mode=(
-            api.ConnectorMode.STREAMING if is_streaming else api.ConnectorMode.STATIC
-        ),
-        mysql_server_id=server_id,
-    )
     data_format = api.DataFormat(
         format_type="transparent",
         session_type=api.SessionType.UPSERT,
