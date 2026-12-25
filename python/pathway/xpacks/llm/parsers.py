@@ -543,9 +543,11 @@ class DoclingParser(pw.UDF):
         from docling_core.types.doc.document import PictureItem, TableItem, TextItem
         from docling_core.types.doc.labels import DocItemLabel
 
+        from pathway.xpacks.llm._docling_chunking import _items_with_heading_text
+
         text = ""
 
-        for item, level in doc.iterate_items():
+        for item, level, heading in _items_with_heading_text(doc):
 
             if isinstance(item, TextItem):
                 label: DocItemLabel = item.label
@@ -562,10 +564,10 @@ class DoclingParser(pw.UDF):
                 if label == DocItemLabel.SECTION_HEADER:
                     text += "#" * (level + 1) + " "
 
-                text += item.text
+                text += heading if heading is not None else item.text
 
             elif isinstance(item, TableItem):
-                table_df = item.export_to_dataframe()
+                table_df = item.export_to_dataframe(doc=doc)
                 text += table_df.to_markdown(index=False)
                 captions = [c.text for c in [r.resolve(doc) for r in item.captions]]
                 if len(captions):

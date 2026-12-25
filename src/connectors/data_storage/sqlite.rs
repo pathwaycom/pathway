@@ -27,7 +27,7 @@ use crate::persistence::frontier::OffsetAntichain;
 use crate::python_api::ValueField;
 
 use rusqlite::params_from_iter;
-use rusqlite::types::{ToSqlOutput, Value as SqliteOwnedValue, ValueRef as SqliteValue};
+use rusqlite::types::{Value as SqliteOwnedValue, ValueRef as SqliteValue};
 use rusqlite::{Connection as SqliteConnection, TransactionBehavior};
 use serde_json::Value as JsonValue;
 
@@ -1678,13 +1678,9 @@ impl Writer for SqliteWriter {
                 )?));
                 params
             };
-            let bound: Vec<ToSqlOutput<'_>> = params
-                .iter()
-                .map(|v| ToSqlOutput::Borrowed(v.into()))
-                .collect();
             tx.execute(
                 &self.query_template.build_query(ctx.diff),
-                params_from_iter(bound),
+                params_from_iter(params),
             )?;
         }
         tx.commit()?;

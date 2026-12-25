@@ -6,7 +6,7 @@ use opentelemetry_sdk::{
         Temporality,
     },
 };
-use rusqlite::{params, types::ToSqlOutput, Connection, ToSql};
+use rusqlite::{params, types::Assign, Connection, ToSql};
 use std::{error, path::Path, time::SystemTime};
 use std::{sync::Arc, sync::Mutex, time::Duration, time::UNIX_EPOCH};
 use thiserror::Error;
@@ -88,12 +88,12 @@ impl From<f64> for Number {
 }
 
 impl ToSql for Number {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(match *self {
-            Number::I64(i) => ToSqlOutput::from(i),
-            Number::U64(u) => ToSqlOutput::from(i64::try_from(u).unwrap_or(i64::MAX)),
-            Number::F64(f) => ToSqlOutput::from(f),
-        })
+    fn to_sql(&self, assign: Assign<'_>) -> rusqlite::Result<()> {
+        match *self {
+            Number::I64(i) => assign.assign_int(i),
+            Number::U64(u) => assign.assign_int(i64::try_from(u).unwrap_or(i64::MAX)),
+            Number::F64(f) => assign.assign_real(f),
+        }
     }
 }
 

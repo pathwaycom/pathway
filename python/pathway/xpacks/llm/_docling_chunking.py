@@ -13,12 +13,16 @@ from pathway.optional_import import optional_imports
 with optional_imports("xpack-llm-docs"):
     from docling.chunking import HierarchicalChunker, HybridChunker
     from docling_core.transforms.chunker import BaseChunk, DocChunk, DocMeta
+    from docling_core.transforms.serializer.common import get_inline_content_group
+    from docling_core.transforms.serializer.markdown import MarkdownDocSerializer
     from docling_core.types.doc.document import (
         CodeItem,
         DocItem,
         DoclingDocument,
+        FormulaItem,
         LevelNumber,
         ListItem,
+        NodeItem,
         PictureItem,
         SectionHeaderItem,
         TableItem,
@@ -26,6 +30,34 @@ with optional_imports("xpack-llm-docs"):
         TitleItem,
     )
     from docling_core.types.doc.labels import DocItemLabel
+
+
+def _items_with_heading_text(
+    document: DoclingDocument,
+) -> Iterator[tuple[NodeItem, int, str | None]]:
+    """Keep rich heading contents together and out of the document body."""
+    visited: set[str] = set()
+    serializer = MarkdownDocSerializer(doc=document)
+    for item, level in document.iterate_items():
+        if item.self_ref in visited:
+            continue
+        heading = None
+        if isinstance(item, TextItem) and item.label in (
+            DocItemLabel.SECTION_HEADER,
+            DocItemLabel.TITLE,
+        ):
+            heading = item.text
+            if not heading:
+                content: NodeItem | None = get_inline_content_group(item, document)
+                if content is None and len(item.children) == 1:
+                    child = item.children[0].resolve(document)
+                    if isinstance(child, (FormulaItem, CodeItem)):
+                        content = child
+                if content is not None:
+                    heading = serializer.serialize(
+                        item=content, visited=visited, is_inline_scope=True
+                    ).text
+        yield item, level, heading
 
 
 class _HierarchicalChunker(HierarchicalChunker):
@@ -49,7 +81,7 @@ class _HierarchicalChunker(HierarchicalChunker):
         """
         heading_by_level: dict[LevelNumber, str] = {}
         list_items: list[TextItem] = []
-        for item, level in dl_doc.iterate_items():
+        for item, level, heading in _items_with_heading_text(dl_doc):
             captions = None
             if isinstance(item, DocItem):
 
@@ -87,7 +119,9 @@ class _HierarchicalChunker(HierarchicalChunker):
                         if isinstance(item, SectionHeaderItem)
                         else (0 if label == DocItemLabel.TITLE else 1)
                     )
-                    heading_by_level[level] = item.text
+                    heading_by_level[level] = (
+                        heading if heading is not None else item.text
+                    )
 
                     # remove headings of higher level as they just went out of scope
                     keys_to_del = [k for k in heading_by_level if k > level]
@@ -107,7 +141,7 @@ class _HierarchicalChunker(HierarchicalChunker):
                     text = item.text
                 # these two following elifs are Pathway custom behavior
                 elif isinstance(item, TableItem):
-                    table_df = item.export_to_dataframe()
+                    table_df = item.export_to_dataframe(doc=dl_doc)
                     text = table_df.to_markdown(index=False)
                     captions = [
                         c.text for c in [r.resolve(dl_doc) for r in item.captions]
