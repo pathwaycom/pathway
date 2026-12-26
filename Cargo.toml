@@ -74,7 +74,7 @@ jemallocator = { version = "0.5.4", features = ["stats", "disable_initial_exec_t
 jmespath = "0.5.0"
 libc = "0.2.172"
 log = { version = "0.4.27", features = ["std"] }
-lz4_flex = "0.14.0"
+lz4_flex = "1.0.0"
 # MongoDB 3.9 drops support for servers older than 4.4.
 mongodb = { version = "~3.8.2", features = ["sync"] }
 mysql = { version = "28.0.4", features = ["binlog"] }
