@@ -26,6 +26,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - CSV inputs accept timestamps ending in `Z` or `z` for columns declared as `DateTimeUtc`.
 - `pw.io.postgres.read` in `"streaming"` mode no longer keeps PostgreSQL from recycling the write-ahead log while the table is idle and other tables of the database are written.
 - `pw.io.postgres.read` in `"streaming"` mode keeps the row when an `UPDATE` of a table with `REPLICA IDENTITY FULL` leaves its primary key unchanged.
+- `pw.xpacks.llm.parsers.ImageParser`, `SlideParser` and `DoclingParser` (with the `"llm"` image or table strategy) now default to `gpt-6-luna` when no LLM is given, because OpenAI shuts down `gpt-4o-mini` on 14 January 2027. The new default has different capabilities and pricing.
 
 ## [0.35.0] - 2026-12-16
 
