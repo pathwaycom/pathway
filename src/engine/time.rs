@@ -269,6 +269,19 @@ impl DateTimeUtc {
 
     pub fn strptime(date_string: &str, format: &str) -> DataResult<Self> {
         let format = Self::sanitize_format_string(format)?;
+        // Chrono's `%z` accepts numeric offsets such as `+00:00`, but not
+        // the ISO 8601 / RFC 3339 `Z` suffix denoting UTC. Normalize it to
+        // the equivalent numeric offset so `...T00:00:00Z` parses like
+        // `...T00:00:00+00:00`.
+        let normalized;
+        let date_string = if format.contains("%z")
+            && (date_string.ends_with('Z') || date_string.ends_with('z'))
+        {
+            normalized = format!("{}+00:00", &date_string[..date_string.len() - 1]);
+            &normalized
+        } else {
+            date_string
+        };
         match chrono::DateTime::parse_from_str(date_string, &format) {
             Ok(datetime) => datetime.try_into(),
             Err(e) => Err(DataError::ParseError(format!(
@@ -611,5 +624,34 @@ where
         Err(e) => Err(DataError::ParseError(format!(
             "cannot parse time zone {timezone:?}: {e}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DateTimeUtc;
+
+    const ISO_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.f%z";
+
+    #[test]
+    fn strptime_accepts_z_suffix_as_utc() {
+        let with_z = DateTimeUtc::strptime("2025-01-01T00:00:00Z", ISO_FORMAT).unwrap();
+        let with_offset = DateTimeUtc::strptime("2025-01-01T00:00:00+00:00", ISO_FORMAT).unwrap();
+        assert_eq!(with_z, with_offset);
+    }
+
+    #[test]
+    fn strptime_accepts_z_suffix_with_nanoseconds() {
+        let with_z = DateTimeUtc::strptime("2025-01-01T00:00:00.000000016Z", ISO_FORMAT).unwrap();
+        let with_offset =
+            DateTimeUtc::strptime("2025-01-01T00:00:00.000000016+00:00", ISO_FORMAT).unwrap();
+        assert_eq!(with_z, with_offset);
+    }
+
+    #[test]
+    fn strptime_still_normalizes_nonzero_offsets() {
+        let offset = DateTimeUtc::strptime("2025-01-01T05:30:00+05:30", ISO_FORMAT).unwrap();
+        let utc = DateTimeUtc::strptime("2025-01-01T00:00:00Z", ISO_FORMAT).unwrap();
+        assert_eq!(offset, utc);
     }
 }
