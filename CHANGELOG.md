@@ -5,8 +5,25 @@ All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
+### Added
+- `pw.column_definition` accepts a `format` parameter for `pw.DateTimeNaive` and `pw.DateTimeUtc` columns: connectors that read CSV or JSON data (such as `pw.io.csv.read`, `pw.io.jsonlines.read`, `pw.io.fs.read` or `pw.io.kafka.read`) parse the column from strings in this format instead of the default `2024-02-29T13:07:03.25` form, and the Python connector accepts strings in this format in addition to `datetime` values. The format uses the directives of `datetime.strptime` (`%a`, `%A`, `%b`, `%B`, `%d`, `%f`, `%G`, `%H`, `%I`, `%j`, `%m`, `%M`, `%p`, `%S`, `%u`, `%U`, `%V`, `%w`, `%W`, `%y`, `%Y`, `%z`, `%%`), and an accepted value is read as the same date and time as `datetime.strptime` reads it. A `pw.DateTimeUtc` column needs a format with `%z`, a `pw.DateTimeNaive` column one without it; invalid formats are rejected when the schema is defined, and connectors that do not read the column from strings (such as SQLite, PostgreSQL, Debezium, Delta Lake or Iceberg) reject a schema with a format.
+- `pw.io.postgres.read` accepts `replication_slot_name`: in `"streaming"` mode, it streams the changes from a logical replication slot you create and manage, instead of a temporary slot of its own. With such a slot the connector supports persistence: a restarted pipeline continues from the persisted position in the write-ahead log instead of reading the whole table again.
+- `pw.io.postgres.read` can deduce the schema of the table: when `schema` is omitted, the columns, their types and nullability, and the primary key are read from the PostgreSQL catalog when the table is constructed. The types follow the type conversion table of the connector, and the deduced schema is logged as a class definition that can be pasted into the code. Persistence and multi-process runs still require an explicit schema.
+- `pw.io.mysql.read` can deduce the schema of the table in the same way: when `schema` is omitted, the columns, their types and nullability, and the primary key are read from `information_schema`. A column of a type the connector cannot read makes the deduction fail.
+
+### Changed
+- `pw.io.deltalake.read` with `schema` omitted also reads tables that were not written by Pathway: the columns are deduced from their Delta types. Previously such tables required an explicit schema.
+- Minimum dependency versions were raised to include security fixes in the optional LLM dependencies: `litellm` 1.103.11 and `transformers` 4.53.0. Milvus support requires `pymilvus` 2.6.19, which stores negative integer primary keys correctly and connects to port 443 for an HTTPS URI without a port (some earlier 2.6 releases used port 19530).
+- **BREAKING**: The `xpack-llm-docs` extra requires `docling` 2.159.2 and `docling-core` 2.98.0 (previously below 2.67 and 2.58), which include security fixes. `DoclingParser` therefore uses newer Docling PDF layout processing and can split the same document into different chunks, so an index built with an older version may differ from one built now; re-parse documents if their chunks must stay consistent. Spreadsheet currency and unit labels are also retained when present in cell formats, and headings with inline equations remain attached to their document sections.
+- The document extra keeps its OpenCV packages on version 4 to prevent incompatible shared `cv2` files from breaking imports.
+- **BREAKING**: S3 object operations reject keys containing `.` or `..` path segments with an error. Previously URL normalization could silently turn such a key into a different one (for example `a/../key` into `key`); use the normalized key instead. The bundled SQLite library is updated to 3.55.0.
+- Schema deduction in `pw.io.pulsar.read` accepts a field named `id`, which an explicit schema accepts as well, and logs the deduced schema as a class definition that can be pasted into the code.
+- `pw.io.fs.read` and the other filesystem readers (`pw.io.csv.read`, `pw.io.jsonlines.read`, `pw.io.plaintext.read`) in streaming mode no longer miss changes to a file that is replaced with `mv`/`rename`, or rewritten within the same second, while keeping its size and modification time. As a result, a newly written file may appear up to about a second later, and a file that keeps changing is reread at least every five seconds.
+
 ### Fixed
-- `pw.DateTimeUtc` values written with the ISO 8601 `Z` suffix, for example `2025-01-01T00:00:00Z`, are now accepted when reading CSV, JSON and other text formats, instead of being dropped with a parse error. They parse as UTC, the same as the equivalent `+00:00` offset.
+- CSV inputs accept timestamps ending in `Z` or `z` for columns declared as `DateTimeUtc`.
+- `pw.io.postgres.read` in `"streaming"` mode no longer keeps PostgreSQL from recycling the write-ahead log while the table is idle and other tables of the database are written.
+- `pw.io.postgres.read` in `"streaming"` mode keeps the row when an `UPDATE` of a table with `REPLICA IDENTITY FULL` leaves its primary key unchanged.
 
 ## [0.35.0] - 2026-12-16
 
