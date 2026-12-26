@@ -14,7 +14,7 @@ use std::vec::IntoIter;
 
 use derivative::Derivative;
 use itertools::Itertools;
-use smallvec::SmallVec;
+use smallvec_v2::SmallVec;
 
 use super::error::{DataError, DynError, DynResult};
 use super::time::{DateTime, DateTimeNaive, DateTimeUtc, Duration};
@@ -25,13 +25,13 @@ use crate::mat_mul::mat_mul;
 
 #[derive(Debug)]
 pub enum Expressions {
-    Explicit(SmallVec<[Arc<Expression>; 2]>),
+    Explicit(SmallVec<Arc<Expression>, 2>),
     Arguments(Range<usize>),
 }
 
 #[derive(Debug)]
 pub enum MaybeOwnedValues<'a> {
-    Owned(SmallVec<[Value; 2]>),
+    Owned(SmallVec<Value, 2>),
     Borrowed(&'a [Value]),
 }
 

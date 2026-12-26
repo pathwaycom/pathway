@@ -11,8 +11,8 @@ use crate::connectors::metadata::SourceMetadata;
 use crate::connectors::{DataEventType, Offset, ReaderContext, SessionType, SnapshotEvent};
 use crate::engine::error::{limit_length, DynError, DynResult, STANDARD_OBJECT_LENGTH_LIMIT};
 use crate::engine::{
-    value::parse_pathway_pointer, value::Kind as ValueKind, DateTimeNaive, DateTimeUtc,
-    Duration as EngineDuration, Error, Key, Result, Timestamp, Type, Value,
+    value::parse_pathway_pointer, value::Kind as ValueKind, DateTimeFormat, DateTimeNaive,
+    DateTimeUtc, Duration as EngineDuration, Error, Key, Result, Timestamp, Type, Value,
 };
 
 use async_nats::header::HeaderMap as NatsHeaders;
@@ -249,6 +249,8 @@ pub struct InnerSchemaField {
     pub type_: Type,
     pub default: Option<Value>, // None means that there is no default for the field
     pub json_schema: Option<json_schema::JsonSchema>,
+    /// The format of date-time values that come as strings.
+    pub format: Option<DateTimeFormat>,
 }
 
 impl InnerSchemaField {
@@ -257,6 +259,7 @@ impl InnerSchemaField {
             type_,
             default,
             json_schema: None,
+            format: None,
         }
     }
 
@@ -278,7 +281,15 @@ impl InnerSchemaField {
             return validate_json_field(json, &self.type_, validation, name);
         }
         match value {
-            Some(value) => Ok(value?),
+            Some(value) => {
+                let value = value?;
+                match (&self.format, &value) {
+                    (Some(format), Value::String(raw_value)) => {
+                        parse_with_format(raw_value, format, &self.type_, name)
+                    }
+                    _ => Ok(value),
+                }
+            }
             None => self.default.clone().ok_or(
                 ParseError::NoDefault {
                     field_name: name.to_string(),
@@ -822,6 +833,22 @@ fn parse_str_with_type(raw_value: &str, type_: &Type) -> Result<Value, DynError>
     }
 }
 
+fn parse_with_format(
+    raw_value: &str,
+    format: &DateTimeFormat,
+    type_: &Type,
+    field_name: &str,
+) -> DynResult<Value> {
+    Ok(format
+        .parse_value(raw_value, type_)
+        .map_err(|e| ParseError::SchemaNotSatisfied {
+            field_name: field_name.to_string(),
+            value: raw_value.to_string(),
+            type_: type_.clone(),
+            error: e.into(),
+        })?)
+}
+
 fn parse_with_type(
     raw_value: &str,
     schema: &InnerSchemaField,
@@ -832,6 +859,13 @@ fn parse_with_type(
         {
             return Ok(default.clone());
         }
+    }
+
+    if let Some(format) = &schema.format {
+        if schema.type_.is_optional() && can_represent_null_value(raw_value) {
+            return Ok(Value::None);
+        }
+        return parse_with_format(raw_value, format, &schema.type_, field_name);
     }
 
     let result = if let Some(validation) = &schema.json_schema {
@@ -970,8 +1004,12 @@ fn parse_json_field(
     value: &JsonValue,
     dtype: &Type,
     validation: Option<&json_schema::JsonSchema>,
+    format: Option<&DateTimeFormat>,
     field_name: &str,
 ) -> DynResult<Value> {
+    if let (Some(format), JsonValue::String(raw_value)) = (format, value) {
+        return parse_with_format(raw_value, format, dtype, field_name);
+    }
     if let Some(validation) = validation {
         return validate_json_field(value.clone(), dtype, validation, field_name);
     }
@@ -994,21 +1032,22 @@ fn values_by_names_from_json(
 ) -> ValueFieldsWithErrors {
     let mut parsed_values = Vec::with_capacity(field_names.len());
     for value_field in field_names {
-        let (default_value, dtype, validation) = {
+        let (default_value, dtype, validation, format) = {
             if let Some(schema_item) = schema.get(value_field) {
                 (
                     schema_item.default.as_ref(),
                     &schema_item.type_,
                     schema_item.json_schema.as_ref(),
+                    schema_item.format.as_ref(),
                 )
             } else {
-                (None, &Type::Any, None)
+                (None, &Type::Any, None, None)
             }
         };
 
         let value = if let Some(path) = column_paths.get(value_field) {
             if let Some(value) = payload.pointer(path) {
-                parse_json_field(value, dtype, validation, value_field)
+                parse_json_field(value, dtype, validation, format, value_field)
             } else if let Some(default) = default_value {
                 Ok(default.clone())
             } else if field_absence_is_error {
@@ -1022,7 +1061,7 @@ fn values_by_names_from_json(
                 Ok(Value::None)
             }
         } else if let Some(found_value) = payload.get(value_field) {
-            parse_json_field(found_value, dtype, validation, value_field)
+            parse_json_field(found_value, dtype, validation, format, value_field)
         } else if let Some(default) = default_value {
             Ok(default.clone())
         } else if field_absence_is_error {

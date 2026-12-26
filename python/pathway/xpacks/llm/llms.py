@@ -8,6 +8,7 @@ This module contains UDFs for calling LLMs chat services:
 """
 
 import copy
+import inspect
 import json
 import logging
 import uuid
@@ -509,6 +510,19 @@ class HFPipelineChat(BaseChat):
             import transformers
 
         super().__init__(max_batch_size=batch_size)
+        model_kwargs = pipeline_kwargs.get("model_kwargs")
+        dtype_keys = {"dtype", "torch_dtype"}
+        if not dtype_keys.intersection(pipeline_kwargs) and not (
+            isinstance(model_kwargs, dict) and dtype_keys.intersection(model_kwargs)
+        ):
+            # Transformers changed its default to "auto" and later renamed
+            # the argument. Preserve the previous model-loading default.
+            dtype_arg = (
+                "dtype"
+                if "dtype" in inspect.signature(transformers.pipeline).parameters
+                else "torch_dtype"
+            )
+            pipeline_kwargs[dtype_arg] = None
         self.pipeline = transformers.pipeline(
             model=model, device=device, **pipeline_kwargs
         )

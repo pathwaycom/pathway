@@ -22,6 +22,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 - CSV inputs accept timestamps ending in `Z` or `z` for columns declared as `DateTimeUtc`.
+- `pw.DateTimeUtc` values ending in `Z` or `z` are also accepted in `dt.strptime` expressions whose format contains `%z`, parsing as UTC like the equivalent `+00:00` offset.
 - `pw.io.postgres.read` in `"streaming"` mode no longer keeps PostgreSQL from recycling the write-ahead log while the table is idle and other tables of the database are written.
 - `pw.io.postgres.read` in `"streaming"` mode keeps the row when an `UPDATE` of a table with `REPLICA IDENTITY FULL` leaves its primary key unchanged.
 

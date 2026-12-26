@@ -5,8 +5,6 @@ from __future__ import annotations
 import datetime
 import functools
 import inspect
-import json
-import keyword
 import logging
 import math
 import os
@@ -25,7 +23,7 @@ from pathway.internals._io_helpers import (
 )
 from pathway.internals.api import ConnectorMode, PathwayType, ReadMethod
 from pathway.internals.expression import ColumnReference
-from pathway.internals.schema import Schema, schema_from_dict
+from pathway.internals.schema import Schema
 from pathway.internals.table import Table
 
 if TYPE_CHECKING:
@@ -825,10 +823,10 @@ def explore_schema(
     *,
     source_description: str,
     format: str | None = None,
-    schema_name: str | None = None,
 ) -> type[Schema]:
     """Deduces a ``pw.Schema`` from the schema the data source itself
-    declares (e.g. the topic's schema in the Pulsar registry).
+    declares (e.g. a table in the database catalog, or the topic's schema in
+    the Pulsar registry).
 
     The deduction happens at pipeline construction time, so the resulting
     table is statically typed as usual. The returned value is an ordinary
@@ -836,8 +834,12 @@ def explore_schema(
     the standard schema utilities, or write a schema by hand instead — an
     explicit schema always wins over the deduction.
 
+    The engine does all the work: the storage's own module maps its types
+    to Pathway ones, and the engine builds the schema out of them. Nothing
+    here depends on the storage.
+
     Internal for now; connectors call it when their ``schema`` parameter is
-    omitted for a format that supports the deduction.
+    omitted.
     """
     # In a multi-process run every process constructs its own graph, so each
     # would query the source independently — and a schema change between
@@ -851,47 +853,18 @@ def explore_schema(
             "make the processes construct diverging computation graphs. Pass "
             "an explicit schema instead."
         )
-    fields = api.explore_schema(data_storage, format)
-    # `id` resolves to the row key and would silently shadow the column;
-    # `_metadata` is claimed by the metadata machinery. Neither can be
-    # renamed by the deduction, so such fields must fail loudly.
-    reserved_column_names = {"id", METADATA_COLUMN_NAME}
-    columns: dict[str, Any] = {}
-    for name, type_descriptor_json, has_default, default, doc, nested_json in fields:
-        if name in reserved_column_names:
-            raise ValueError(
-                f"The deduced schema of {source_description} contains the field "
-                f"{name!r}, which is a reserved Pathway column name. Pass an "
-                f"explicit schema that omits this field (for the 'json' format, "
-                f"json_field_paths can map it onto a different column name)."
-            )
-        if not name.isidentifier() or keyword.iskeyword(name):
-            raise ValueError(
-                f"The deduced schema of {source_description} contains the field "
-                f"{name!r}, which is not usable as a Pathway column name. Pass "
-                f"an explicit schema instead."
-            )
-        entry: dict[str, Any] = {"dtype": json.loads(type_descriptor_json)}
-        # The presence flag distinguishes "no default" from a default that
-        # is legitimately None (e.g. an optional Avro field with
-        # "default": null).
-        if nested_json is not None:
-            entry["_json_schema"] = json.loads(nested_json)
-        if has_default:
-            entry["default_value"] = default
-        if doc:
-            entry["description"] = doc
-        columns[name] = entry
-    if not columns:
-        raise ValueError(
-            f"The deduced schema of {source_description} has no columns. Pass "
-            f"an explicit schema instead."
-        )
-    schema = schema_from_dict(columns, name=schema_name)
-    # The deduced contract is implicit, so make it visible: with an explicit
-    # schema a typo fails loudly, while here the pipeline just runs with
-    # whatever the source declared.
-    logging.info("Deduced the schema of %s: %s", source_description, schema)
+    schema = api.explore_schema(
+        data_storage, source_description=source_description, format=format
+    )
+    # The deduced contract is implicit, so make it visible, in a form that
+    # can be pasted into the code to turn it into an explicit schema: with
+    # an explicit schema a typo fails loudly, while here the pipeline just
+    # runs with whatever the source declared.
+    logging.info(
+        "Deduced the schema of %s:\n%s",
+        source_description,
+        schema.generate_class(class_name="DeducedSchema"),
+    )
     return schema
 
 

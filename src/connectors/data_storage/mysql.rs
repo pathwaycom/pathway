@@ -26,6 +26,7 @@ use crate::connectors::data_storage::{
     CommitPossibility, ConnectorMode, ConversionError, SqlQueryTemplate, StopSignal,
     TableWriterInitMode, ValuesMap,
 };
+use crate::connectors::exploration::ExploredField;
 use crate::connectors::metadata::MysqlMetadata;
 use crate::connectors::offset::{Offset, OffsetKey, OffsetValue, EMPTY_OFFSET};
 use crate::connectors::socket_guard::{
@@ -1187,6 +1188,18 @@ pub enum MysqlReaderError {
     #[error("table {table:?} was not found in MySQL database {database:?}")]
     TableNotFound { database: String, table: String },
 
+    /// A column of the table has a type the reader cannot parse, so no schema
+    /// can be deduced for it.
+    #[error(
+        "column {column:?} of table {table:?} has MySQL type {column_type:?}, which \
+         pw.io.mysql.read cannot read; pass an explicit schema that omits this column"
+    )]
+    UnreadableColumnType {
+        table: String,
+        column: String,
+        column_type: String,
+    },
+
     /// The schema declares columns absent from the source table.
     #[error(
         "schema column(s) {missing:?} declared by pw.io.mysql.read are missing \
@@ -1378,6 +1391,81 @@ fn convert_mysql_value(
     };
 
     converted.ok_or_else(|| Box::new(conversion_error(value, field_name, dtype)))
+}
+
+/// The Pathway type the reader produces for a `MySQL` column, as documented
+/// in the read-side type conversion table. `data_type` is the bare type name
+/// (`DATA_TYPE` in `information_schema.COLUMNS`), `column_type` the full one
+/// (`COLUMN_TYPE`, e.g. `tinyint(1)` or `int unsigned`). `None` when the
+/// reader has no mapping for the type.
+fn deduced_column_type(data_type: &str, column_type: &str) -> Option<Type> {
+    let type_ = match data_type {
+        // `BOOLEAN` is an alias of `TINYINT(1)`; MySQL 8 keeps the display
+        // width of this one type for exactly that reason.
+        "tinyint" if column_type.starts_with("tinyint(1)") => Type::Bool,
+        "tinyint" | "smallint" | "mediumint" | "int" | "bigint" | "year" => Type::Int,
+        "decimal" | "float" | "double" => Type::Float,
+        "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set" => {
+            Type::String
+        }
+        "json" => Type::Json,
+        "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => Type::Bytes,
+        "date" | "datetime" | "timestamp" => Type::DateTimeNaive,
+        "time" => Type::Duration,
+        _ => return None,
+    };
+    Some(type_)
+}
+
+/// Deduces the columns of a table from `information_schema`: the `MySQL`
+/// half of `schema=None` in `pw.io.mysql.read`. The database is the one the
+/// connection string names, as for the reader. A column of a type the reader
+/// cannot parse fails the deduction: unlike some other sources, the reader
+/// has no fallback for an untyped column.
+pub fn explore_schema(
+    opts: MysqlOpts,
+    table_name: &str,
+) -> Result<Vec<ExploredField>, MysqlReaderError> {
+    let database = opts
+        .get_db_name()
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .ok_or(MysqlReaderError::DatabaseNotSpecified)?;
+    let mut conn = MysqlRawConn::new(with_socket_guards(opts, SilenceProfile::Reader))?;
+    let query = "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY \
+                 FROM information_schema.COLUMNS \
+                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+                 ORDER BY ORDINAL_POSITION";
+    let columns: Vec<(String, String, String, String, String)> =
+        conn.exec(query, (database.clone(), table_name))?;
+    if columns.is_empty() {
+        return Err(MysqlReaderError::TableNotFound {
+            database,
+            table: table_name.to_string(),
+        });
+    }
+    columns
+        .into_iter()
+        .map(|(name, data_type, column_type, is_nullable, column_key)| {
+            let data_type = data_type.to_lowercase();
+            let column_type = column_type.to_lowercase();
+            let Some(type_) = deduced_column_type(&data_type, &column_type) else {
+                return Err(MysqlReaderError::UnreadableColumnType {
+                    table: table_name.to_string(),
+                    column: name,
+                    column_type,
+                });
+            };
+            let type_ = if is_nullable == "YES" {
+                Type::Optional(type_.into())
+            } else {
+                type_
+            };
+            let mut field = ExploredField::new(name, type_);
+            field.primary_key = column_key == "PRI";
+            Ok(field)
+        })
+        .collect()
 }
 
 /// Unified `MySQL` reader for both static and streaming (binlog) modes.
@@ -2049,6 +2137,36 @@ impl Reader for MysqlReader {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn schema_deduction_follows_the_reader_conversion() {
+        use super::deduced_column_type;
+        use crate::engine::Type;
+        let cases = [
+            ("tinyint", "tinyint(1)", Some(Type::Bool)),
+            ("tinyint", "tinyint", Some(Type::Int)),
+            ("bigint", "bigint unsigned", Some(Type::Int)),
+            ("year", "year", Some(Type::Int)),
+            ("decimal", "decimal(10,2)", Some(Type::Float)),
+            ("double", "double", Some(Type::Float)),
+            ("enum", "enum('a','b')", Some(Type::String)),
+            ("longtext", "longtext", Some(Type::String)),
+            ("json", "json", Some(Type::Json)),
+            ("varbinary", "varbinary(8)", Some(Type::Bytes)),
+            ("date", "date", Some(Type::DateTimeNaive)),
+            ("timestamp", "timestamp", Some(Type::DateTimeNaive)),
+            ("time", "time", Some(Type::Duration)),
+            ("bit", "bit(1)", None),
+            ("geometry", "geometry", None),
+        ];
+        for (data_type, column_type, expected) in cases {
+            assert_eq!(
+                deduced_column_type(data_type, column_type),
+                expected,
+                "{column_type}"
+            );
+        }
+    }
+
     use std::cmp::Ordering;
 
     use super::{binlog_coords_cmp, MysqlReader};

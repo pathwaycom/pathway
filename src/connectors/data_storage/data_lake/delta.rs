@@ -44,9 +44,10 @@ use tokio::runtime::Runtime as TokioRuntime;
 
 use super::{
     arrow::DecimalSerializationError, columns_into_pathway_values,
-    columns_into_pathway_values_with_schema, nested::NestedSchemas,
-    parquet_row_into_values_map_with_schema, LakeBatchWriter, LakeWriterSettings, MaintenanceMode,
-    MetadataPerColumn, PATHWAY_COLUMN_META_FIELD, SPECIAL_OUTPUT_FIELDS,
+    columns_into_pathway_values_with_schema, explored_field_from_pathway_metadata,
+    nested::NestedSchemas, parquet_row_into_values_map_with_schema, LakeBatchWriter,
+    LakeWriterSettings, MaintenanceMode, MetadataPerColumn, PATHWAY_COLUMN_META_FIELD,
+    SPECIAL_OUTPUT_FIELDS,
 };
 use crate::async_runtime::create_async_tokio_runtime;
 use crate::connectors::data_format::{
@@ -58,6 +59,7 @@ use crate::connectors::data_storage::scanner::S3Scanner;
 use crate::connectors::data_storage::{
     CommitPossibility, ConnectorMode, ConversionError, StopSignal, ValuesMap,
 };
+use crate::connectors::exploration::ExploredField;
 use crate::connectors::metadata::ParquetMetadata;
 use crate::connectors::{
     DataEventType, OffsetKey, OffsetValue, ReadError, ReadResult, Reader, ReaderContext,
@@ -227,6 +229,15 @@ pub enum DeltaError {
 
     #[error("deletion vectors in delta tables are not supported")]
     DeletionVectorsNotSupported,
+
+    #[error(
+        "column {column:?} has the Delta type {delta_type}, for which no Pathway type can be \
+         deduced; pass an explicit schema"
+    )]
+    UndeducibleColumnType { column: String, delta_type: String },
+
+    #[error("{0}")]
+    InvalidPathwayMetadata(String),
 }
 
 // `?` on `DeltaTableError` / `DecimalSerializationError` only walks one `From`
@@ -968,6 +979,99 @@ const APPEND_ONLY_PROPERTY_NAME: &str = "delta.appendOnly";
 const DELTA_LAKE_INITIAL_POLL_DURATION: Duration = Duration::from_millis(5);
 const DELTA_LAKE_MAX_POLL_DURATION: Duration = Duration::from_millis(100);
 const DELTA_LAKE_POLL_BACKOFF: u32 = 2;
+
+/// The Pathway type the reader produces for a Delta column type, following
+/// the read-side type conversion. `None` for the types (structs, maps, ...)
+/// whose Pathway counterpart is ambiguous without the Pathway metadata.
+fn deduced_column_type(delta_type: &DeltaTableKernelType) -> Option<Type> {
+    let type_ = match delta_type {
+        DeltaTableKernelType::Primitive(primitive) => match primitive {
+            DeltaTablePrimitiveType::Boolean => Type::Bool,
+            DeltaTablePrimitiveType::Byte
+            | DeltaTablePrimitiveType::Short
+            | DeltaTablePrimitiveType::Integer
+            | DeltaTablePrimitiveType::Long => Type::Int,
+            DeltaTablePrimitiveType::Float
+            | DeltaTablePrimitiveType::Double
+            | DeltaTablePrimitiveType::Decimal(_) => Type::Float,
+            DeltaTablePrimitiveType::String => Type::String,
+            DeltaTablePrimitiveType::Binary => Type::Bytes,
+            DeltaTablePrimitiveType::Date | DeltaTablePrimitiveType::TimestampNtz => {
+                Type::DateTimeNaive
+            }
+            DeltaTablePrimitiveType::Timestamp => Type::DateTimeUtc,
+        },
+        DeltaTableKernelType::Array(array) => {
+            let element = deduced_column_type(array.element_type())?;
+            Type::List(if array.contains_null() {
+                Type::Optional(element.into()).into()
+            } else {
+                element.into()
+            })
+        }
+        _ => return None,
+    };
+    Some(type_)
+}
+
+/// Deduces the columns of a Delta table: the Delta Lake half of
+/// `schema=None` in `pw.io.deltalake.read`. A table written by Pathway
+/// carries the full definition of every column in the column metadata,
+/// which is read back as is; the service columns (`time`, `diff`, `_id`)
+/// have none and are skipped. The columns of any other table are deduced
+/// from their Delta types.
+pub fn explore_schema<S: std::hash::BuildHasher>(
+    path: &str,
+    storage_options: &HashMap<String, String, S>,
+) -> Result<Vec<ExploredField>, ReadError> {
+    let storage_options: HashMap<String, String> = storage_options
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let runtime = create_async_tokio_runtime()?;
+    let table_url = ensure_table_uri(path)?;
+    let table = execute_with_retries(
+        || {
+            runtime.block_on(async {
+                open_delta_table(table_url.clone(), storage_options.clone()).await
+            })
+        },
+        RetryConfig::default(),
+        MAX_DELTA_OPEN_RETRIES,
+    )?;
+    let snapshot = table.snapshot()?;
+    let schema = snapshot.schema();
+    let pathway_fields: Vec<ExploredField> = schema
+        .fields()
+        .filter_map(|field| {
+            let metadata = field.metadata().get(PATHWAY_COLUMN_META_FIELD)?;
+            Some(
+                explored_field_from_pathway_metadata(field.name(), &metadata.to_string())
+                    .map_err(|e| ReadError::Delta(DeltaError::InvalidPathwayMetadata(e))),
+            )
+        })
+        .collect::<Result<_, _>>()?;
+    if !pathway_fields.is_empty() {
+        return Ok(pathway_fields);
+    }
+    schema
+        .fields()
+        .map(|field| {
+            let type_ = deduced_column_type(field.data_type()).ok_or_else(|| {
+                ReadError::Delta(DeltaError::UndeducibleColumnType {
+                    column: field.name().clone(),
+                    delta_type: field.data_type().to_string(),
+                })
+            })?;
+            let type_ = if field.is_nullable() {
+                Type::Optional(type_.into())
+            } else {
+                type_
+            };
+            Ok(ExploredField::new(field.name().clone(), type_))
+        })
+        .collect()
+}
 
 impl DeltaTableReader {
     #[allow(clippy::too_many_arguments)]

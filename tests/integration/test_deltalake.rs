@@ -46,6 +46,7 @@ fn run_single_column_save(type_: Type, values: &[Value]) -> eyre::Result<()> {
         default: None,
         metadata: None,
         json_schema: None,
+        format: None,
     }];
 
     let batch_writer = DeltaBatchWriter::new(
@@ -530,6 +531,7 @@ fn test_snapshot_mode() -> eyre::Result<()> {
         default: None,
         metadata: None,
         json_schema: None,
+        format: None,
     }];
 
     let key_first_entry = Key::random();

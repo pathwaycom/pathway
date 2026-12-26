@@ -20,7 +20,7 @@ from pathway.internals._io_helpers import (
 from pathway.internals.config import _check_entitlements
 from pathway.internals.expression import ColumnReference
 from pathway.internals.runtime_type_check import check_arg_types
-from pathway.internals.schema import Schema, schema_from_dict
+from pathway.internals.schema import Schema
 from pathway.internals.table import Table
 from pathway.internals.table_io import table_from_datasource
 from pathway.internals.trace import trace_user_frame
@@ -30,14 +30,15 @@ from pathway.io._utils import (
     _get_unique_name,
     _prepare_s3_connection_settings,
     as_duration_seconds,
+    explore_schema,
     internal_connector_mode,
     read_schema,
 )
 from pathway.io.minio import MinIOSettings
 from pathway.io.s3 import DigitalOceanS3Settings, WasabiS3Settings
 
-_PATHWAY_COLUMN_META_FIELD = "pathway.column.metadata"
 _DELTA_LOG_REL_PATH = "_delta_log"
+_PATHWAY_COLUMN_META_FIELD = "pathway.column.metadata"
 _LAST_CHECKPOINT_BLOCK_NAME = "_last_checkpoint"
 _CHECKPOINT_EXTENSION = ".checkpoint.parquet"
 _TLOG_EXTENSION = ".json"
@@ -368,10 +369,17 @@ def read(
 
     Args:
         uri: URI of the Delta Lake source that must be read.
-        schema: Defines the schema of the resulting table. You can omit this parameter
-            if the table is created using ``pw.io.deltalake.write``, as the schema
-            (excluding the special ``time`` and ``diff`` fields) will then be automatically
-            stored in the Delta Table's columns metadata.
+        schema: Defines the schema of the resulting table. If omitted, it is deduced
+            when the table is constructed. For a table created using
+            ``pw.io.deltalake.write``, the schema (excluding the special ``time`` and
+            ``diff`` fields) is read back from the Delta Table's columns metadata.
+            For any other table, the columns are deduced from their Delta types:
+            integers become ``int``, ``float``, ``double`` and ``decimal`` become
+            ``float``, ``date`` and ``timestamp_ntz`` become ``pw.DateTimeNaive``,
+            ``timestamp`` becomes ``pw.DateTimeUtc``, an ``array`` becomes a
+            ``list``, and nullable columns become optional; a ``struct`` or ``map``
+            column requires an explicit schema. Such a table has no primary key, so
+            it can only be read this way if it is append-only.
         mode: Denotes how the engine polls the new data from the source. Currently
             ``"streaming"`` and ``"static"`` are supported. If set to ``"streaming"``
             the engine will wait for the updates in the specified lake. It will track
@@ -508,11 +516,9 @@ def read(
         backfilling_thresholds=_backfilling_thresholds,
     )
     if schema is None:
-        try:
-            storage_options = data_storage.delta_s3_storage_options()
-        except ValueError:
-            storage_options = {}
-        schema = _read_table_schema_from_metadata(uri, storage_options)
+        schema = explore_schema(
+            data_storage, source_description=f"the Delta table {uri!r}"
+        )
     schema, api_schema = read_schema(schema)
 
     data_format = api.DataFormat(
@@ -536,27 +542,6 @@ def read(
         ),
         debug_datasource=datasource.debug_datasource(debug_data),
     )
-
-
-def _read_table_schema_from_metadata(
-    uri: str, storage_options: dict[str, str] | None
-) -> type[Schema]:
-    from deltalake import DeltaTable
-
-    table = DeltaTable(uri, storage_options=storage_options)
-    schema = table.schema()
-    table_schema = {}
-    for field in schema.fields:
-        name = field.name
-        metadata = field.metadata.get(_PATHWAY_COLUMN_META_FIELD)
-        if metadata is None:
-            continue
-        table_schema[name] = json.loads(metadata)
-    if len(table_schema) == 0:
-        raise ValueError(
-            "No Pathway table schema is stored in the given Delta table's metadata"
-        )
-    return schema_from_dict(table_schema)
 
 
 @check_arg_types

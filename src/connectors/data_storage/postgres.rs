@@ -16,8 +16,9 @@ use native_tls::{Certificate, TlsConnector};
 use ndarray::ArrayD;
 use ordered_float::OrderedFloat;
 use pg_walstream::{
-    CancellationToken, ChangeEvent, ColumnValue, EventType, LogicalReplicationStream,
-    ReplicationSlotOptions, ReplicationStreamConfig, RetryConfig, RowData, StreamingMode,
+    format_lsn, parse_lsn, CancellationToken, ChangeEvent, ColumnValue, EventType,
+    LogicalReplicationStream, PgReplicationConnection, ReplicationSlotOptions,
+    ReplicationStreamConfig, RetryConfig, RowData, SharedLsnFeedback, SlotType, StreamingMode,
 };
 use postgres::binary_copy::BinaryCopyInWriter;
 use postgres::types::Type as PgType;
@@ -32,12 +33,13 @@ use uuid::Uuid;
 use crate::async_runtime::create_async_tokio_runtime;
 use crate::connectors::data_format::FormatterContext;
 use crate::connectors::data_storage::{
-    format_error_chain, CommitPossibility, ConversionError, SqlQueryTemplate, StopSignal,
-    TableContext, TableWriterInitMode, ValuesMap,
+    format_error_chain, CommitPossibility, ConversionError, DeferredAckWorker, SqlQueryTemplate,
+    StopSignal, TableContext, TableWriterInitMode, ValuesMap,
 };
+use crate::connectors::exploration::ExploredField;
 use crate::connectors::metadata::PostgresMetadata;
 use crate::connectors::{
-    DataEventType, OffsetKey, OffsetValue, ReadError, ReadResult, Reader, ReaderContext,
+    DataEventType, Offset, OffsetKey, OffsetValue, ReadError, ReadResult, Reader, ReaderContext,
     StorageType, WriteError, Writer,
 };
 use crate::engine::error::{limit_length, STANDARD_OBJECT_LENGTH_LIMIT};
@@ -3146,6 +3148,17 @@ pub enum ReplicationError {
         actual_udt: String,
     },
 
+    #[error(
+        "Column {schema}.{table}.{column} has PostgreSQL type '{udt}', which \
+         the connector cannot read; pass an explicit schema that omits this column"
+    )]
+    UnreadableColumnType {
+        schema: String,
+        table: String,
+        column: String,
+        udt: String,
+    },
+
     #[error("
         Primary key mismatch for a non-append-only table {schema}.{table}: expected columns {expected:?}, got {actual:?}
     ")]
@@ -3155,23 +3168,143 @@ pub enum ReplicationError {
         expected: Vec<String>,
         actual: Vec<String>,
     },
+
+    #[error(
+        "Replication slot '{name}' does not exist; create it with: \
+         SELECT pg_create_logical_replication_slot('{name}', 'pgoutput')"
+    )]
+    ReplicationSlotNotFound { name: String },
+
+    #[error("Replication slot '{name}' cannot be used: {reason}")]
+    ReplicationSlotIncompatible { name: String, reason: String },
+
+    #[error(
+        "Replication slot '{name}' has already confirmed the changes up to \
+         {confirmed_flush_lsn}, past the position {start_lsn} the reader has to \
+         continue from, so the changes in between can no longer be read from it. \
+         This happens when another consumer used the slot or it was advanced \
+         manually, or when the persisted state is older than the slot. Start \
+         with an empty persistence storage, or with a new slot, to read the \
+         table from scratch"
+    )]
+    ReplicationSlotAhead {
+        name: String,
+        confirmed_flush_lsn: String,
+        start_lsn: String,
+    },
+
+    #[error("PostgreSQL did not export a snapshot for the initial read of the table")]
+    SnapshotNotExported,
+
+    #[error(
+        "Persistence requires a replication slot managed by the user: pass \
+         replication_slot_name to pw.io.postgres.read"
+    )]
+    PersistenceRequiresReplicationSlot,
 }
 
-fn emit_offset(total_entries_read: &mut usize) -> (OffsetKey, OffsetValue) {
-    *total_entries_read += 1;
-    (
-        OffsetKey::Empty,
-        OffsetValue::PostgresReadEntriesCount(*total_entries_read),
-    )
+/// Produces the offsets of the entries the reader emits.
+///
+/// Every row gets a distinct offset: the row keys of a table without a
+/// primary key are derived from it. When the reader consumes a replication
+/// slot it doesn't own, the offset also carries the WAL position to resume
+/// from, which is what persistence saves.
+#[derive(Debug, Default)]
+struct OffsetTracker {
+    entries_read: usize,
+    wal_lsn: Option<u64>,
 }
 
+impl OffsetTracker {
+    fn tracking_wal_position() -> Self {
+        Self {
+            entries_read: 0,
+            wal_lsn: Some(0),
+        }
+    }
+
+    fn tracks_wal_position(&self) -> bool {
+        self.wal_lsn.is_some()
+    }
+
+    fn wal_lsn(&self) -> Option<u64> {
+        self.wal_lsn
+    }
+
+    /// Moves the tracked WAL position; a no-op unless the position is tracked.
+    fn set_wal_lsn(&mut self, lsn: u64) {
+        if let Some(wal_lsn) = &mut self.wal_lsn {
+            *wal_lsn = lsn;
+        }
+    }
+
+    fn next_row(&mut self) -> Offset {
+        self.entries_read += 1;
+        self.current()
+    }
+
+    fn current(&self) -> Offset {
+        match self.wal_lsn {
+            Some(lsn) => (
+                OffsetKey::Postgres,
+                OffsetValue::PostgresWalPosition {
+                    lsn,
+                    entries_read: self.entries_read as u64,
+                },
+            ),
+            None => (
+                OffsetKey::Empty,
+                OffsetValue::PostgresReadEntriesCount(self.entries_read),
+            ),
+        }
+    }
+
+    /// An entry without data that only moves the reader's position forward,
+    /// so that the saved position doesn't depend on whether the last
+    /// transaction (or the initial snapshot) had rows of the table.
+    fn position_entry(&self) -> ReadResult {
+        ReadResult::Data(ReaderContext::Empty, self.current())
+    }
+}
+
+/// The replication slot the reader streams the changes from.
+enum WalSlot {
+    /// A temporary slot created by the reader and dropped by `PostgreSQL`
+    /// when the connection closes. Its exported snapshot provides the initial
+    /// state of the table.
+    Temporary { snapshot_name: String },
+    /// A slot created and managed by the user. It outlives the reader, so the
+    /// reader can resume from the WAL position saved by persistence.
+    External {
+        name: String,
+        /// The position saved by persistence, if any.
+        resume_lsn: Option<u64>,
+    },
+}
+
+/// How long a stopping reader waits for the rest of a transaction it has
+/// started to deliver: a persisted position must never fall inside one.
+const TRANSACTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often an idle reader checks whether to send its confirmed position to
+/// the server. The updates themselves are throttled by the stream.
+const STATUS_UPDATE_CHECK_PERIOD: Duration = Duration::from_secs(1);
+
+#[allow(clippy::struct_excessive_bools)]
 pub struct WalReader {
     runtime: TokioRuntime,
     stream: LogicalReplicationStream,
     cancel_token: CancellationToken,
     table_ctx: TableContext,
     is_append_only: bool,
-    effective_snapshot_name: String,
+    connection_string: String,
+    slot: WalSlot,
+    /// Whether the received changes are confirmed to `PostgreSQL` right away.
+    /// With persistence, a change is confirmed only once a checkpoint covers
+    /// it, see `PsqlDeferredAckWorker`.
+    confirm_on_receipt: bool,
+    in_transaction: bool,
+    finish_after_transaction: bool,
 }
 
 #[derive(Debug)]
@@ -3194,9 +3327,11 @@ impl WalReader {
 
         let generated_slot_name =
             Self::generate_replication_slot_name(&table_ctx.schema_name, &table_ctx.table_name);
+        let is_external_slot = settings.replication_slot_name.is_some();
         let config = ReplicationStreamConfig::new(
             settings
                 .replication_slot_name
+                .clone()
                 .unwrap_or_else(|| generated_slot_name.clone()),
             settings.publication_name.clone(),
             2,
@@ -3205,27 +3340,60 @@ impl WalReader {
             Duration::from_secs(30),
             Duration::from_mins(1),
             RetryConfig::default(),
-        )
-        .with_slot_options(ReplicationSlotOptions {
-            temporary: true,
-            two_phase: false,
-            reserve_wal: false,
-            snapshot: Some("export".to_string()),
-            failover: false,
-        });
+        );
+        let config = if is_external_slot {
+            // The slot is the user's: never create one under its name.
+            config
+                .with_slot_options(ReplicationSlotOptions {
+                    temporary: false,
+                    two_phase: false,
+                    reserve_wal: false,
+                    snapshot: None,
+                    failover: false,
+                })
+                .with_existing_slot_required(true)
+        } else {
+            config.with_slot_options(ReplicationSlotOptions {
+                temporary: true,
+                two_phase: false,
+                reserve_wal: false,
+                snapshot: Some("export".to_string()),
+                failover: false,
+            })
+        };
         let cancel_token = CancellationToken::new();
 
         let stream = runtime.block_on(async {
             let mut stream =
                 LogicalReplicationStream::new(&settings.connection_string, config).await?;
-            stream.ensure_replication_slot().await?;
+            if !is_external_slot {
+                stream.ensure_replication_slot().await?;
+            }
             Ok::<LogicalReplicationStream, ReplicationError>(stream)
         })?;
 
-        let effective_snapshot_name = settings
-            .snapshot_name
-            .or_else(|| stream.exported_snapshot_name().map(str::to_owned))
-            .unwrap_or(generated_slot_name);
+        let slot = if let Some(name) = settings.replication_slot_name {
+            warn!(
+                "Streaming the changes of {}.{} from the replication slot '{name}', which is \
+                 managed by the user. PostgreSQL keeps every WAL segment the slot hasn't \
+                 confirmed, so a slot that is no longer consumed, for example after the \
+                 pipeline is stopped for good, makes WAL accumulate on the server until its \
+                 disk is full. Creating, monitoring and dropping the slot is the user's \
+                 responsibility: drop it with SELECT pg_drop_replication_slot('{name}') once \
+                 it is no longer needed.",
+                table_ctx.schema_name, table_ctx.table_name,
+            );
+            WalSlot::External {
+                name,
+                resume_lsn: None,
+            }
+        } else {
+            WalSlot::Temporary {
+                snapshot_name: stream
+                    .exported_snapshot_name()
+                    .map_or(generated_slot_name, str::to_owned),
+            }
+        };
 
         Ok(Self {
             runtime,
@@ -3233,15 +3401,88 @@ impl WalReader {
             cancel_token,
             table_ctx,
             is_append_only,
-            effective_snapshot_name,
+            connection_string: settings.connection_string,
+            slot,
+            confirm_on_receipt: true,
+            in_transaction: false,
+            finish_after_transaction: false,
         })
     }
 
-    fn start_replication(&mut self) -> Result<(), ReadError> {
+    fn start_replication(&mut self, start_lsn: Option<u64>) -> Result<(), ReadError> {
         Ok(self.runtime.block_on(async {
-            self.stream.start(None).await?;
+            self.stream.start(start_lsn).await?;
             Ok::<(), ReplicationError>(())
         })?)
+    }
+
+    /// Exports a snapshot of the database consistent with a WAL position, for
+    /// the initial read of a table whose changes come from a slot the reader
+    /// doesn't own: such a slot exported no snapshot.
+    ///
+    /// The snapshot comes from a temporary slot created on a separate
+    /// connection. It holds every transaction whose commit record lies below
+    /// the slot's consistent point and none at or past it, so streaming the
+    /// user's slot from that point continues it with no gap and no overlap.
+    /// The snapshot stays importable while the returned connection is open;
+    /// closing the connection drops the temporary slot.
+    fn export_snapshot(&self) -> Result<(PgReplicationConnection, String, u64), ReplicationError> {
+        let slot_name = Self::generate_replication_slot_name(
+            &self.table_ctx.schema_name,
+            &self.table_ctx.table_name,
+        );
+        self.runtime.block_on(async {
+            let mut connection =
+                PgReplicationConnection::connect_async(&self.connection_string).await?;
+            let result = connection
+                .create_replication_slot_with_options_async(
+                    &slot_name,
+                    SlotType::Logical,
+                    Some("pgoutput"),
+                    &ReplicationSlotOptions {
+                        temporary: true,
+                        two_phase: false,
+                        reserve_wal: false,
+                        snapshot: Some("export".to_string()),
+                        failover: false,
+                    },
+                )
+                .await?;
+            // CREATE_REPLICATION_SLOT returns: slot_name, consistent_point,
+            // snapshot_name, output_plugin.
+            let consistent_point = result
+                .get_value(0, 1)
+                .map(|lsn| parse_lsn(&lsn))
+                .transpose()?
+                .ok_or(ReplicationError::SnapshotNotExported)?;
+            let snapshot_name = result
+                .get_value(0, 2)
+                .filter(|name| !name.is_empty())
+                .ok_or(ReplicationError::SnapshotNotExported)?;
+            Ok((connection, snapshot_name, consistent_point))
+        })
+    }
+
+    /// Fails if the user's slot has confirmed changes past `start_lsn`:
+    /// `PostgreSQL` would then silently skip the changes in between.
+    fn check_external_slot_position(&mut self, start_lsn: u64) -> Result<(), ReplicationError> {
+        let WalSlot::External { name, .. } = &self.slot else {
+            return Ok(());
+        };
+        let confirmed_flush_lsn = self
+            .runtime
+            .block_on(self.stream.slot_confirmed_flush_lsn())?;
+        match confirmed_flush_lsn {
+            None => Err(ReplicationError::ReplicationSlotNotFound { name: name.clone() }),
+            Some(confirmed_flush_lsn) if confirmed_flush_lsn.value() > start_lsn => {
+                Err(ReplicationError::ReplicationSlotAhead {
+                    name: name.clone(),
+                    confirmed_flush_lsn: format_lsn(confirmed_flush_lsn.value()),
+                    start_lsn: format_lsn(start_lsn),
+                })
+            }
+            Some(_) => Ok(()),
+        }
     }
 
     fn generate_replication_slot_name(schema_name: &str, table_name: &str) -> String {
@@ -3985,11 +4226,59 @@ impl WalReader {
         ReaderContext::Diff((event_type, key, values_map))
     }
 
+    /// Closes the data delivered so far and, when the position is tracked,
+    /// saves `lsn` as the one to resume from.
+    fn advance_to(lsn: u64, offsets: &mut OffsetTracker) -> Vec<PgEventAfterParsing> {
+        let mut result = Vec::with_capacity(2);
+        if offsets.tracks_wal_position() {
+            offsets.set_wal_lsn(lsn);
+            result.push(PgEventAfterParsing::SimpleChange(Box::new(
+                offsets.position_entry(),
+            )));
+        }
+        result.push(PgEventAfterParsing::SimpleChange(Box::new(
+            ReadResult::FinishedSource {
+                commit_possibility: CommitPossibility::Possible,
+            },
+        )));
+        result
+    }
+
+    /// Moves the position forward while the table is idle and the rest of
+    /// the database is written. Since `PostgreSQL` 15, transactions that don't
+    /// touch the published tables aren't sent at all, so without this the
+    /// slot would stay at the last change of the table and keep the WAL from
+    /// being recycled.
+    ///
+    /// The position the server reports between transactions is safe to
+    /// confirm: every transaction committed below it has already been
+    /// delivered, and one still open across it commits above it.
+    fn on_idle(
+        stream: &LogicalReplicationStream,
+        in_transaction: bool,
+        confirm_on_receipt: bool,
+        offsets: &mut OffsetTracker,
+    ) -> Option<Vec<PgEventAfterParsing>> {
+        if in_transaction {
+            return None;
+        }
+        let server_lsn = stream.current_lsn();
+        if confirm_on_receipt {
+            stream.shared_lsn_feedback.update_applied_lsn(server_lsn);
+        }
+        // With the position tracked, it is confirmed only once a checkpoint
+        // covers it: pass it on as an entry without data.
+        if offsets.wal_lsn().is_some_and(|lsn| server_lsn > lsn) {
+            return Some(Self::advance_to(server_lsn, offsets));
+        }
+        None
+    }
+
     fn parse_incoming_event(
         table_ctx: &TableContext,
         is_append_only: bool,
         event: ChangeEvent,
-        total_entries_read: &mut usize,
+        offsets: &mut OffsetTracker,
     ) -> Result<Vec<PgEventAfterParsing>, ReplicationError> {
         let event_type = if matches!(event.event_type, EventType::Delete { .. }) {
             DataEventType::Delete
@@ -4007,16 +4296,22 @@ impl WalReader {
         }
 
         Ok(match event.event_type {
-            EventType::Begin { transaction_id, .. } => {
+            EventType::Begin {
+                transaction_id,
+                final_lsn,
+                ..
+            } => {
+                // The rows of the transaction carry the position of its commit
+                // record: resuming from there delivers the transaction again,
+                // so a position saved in the middle of it loses nothing.
+                offsets.set_wal_lsn(final_lsn.value());
                 vec![PgEventAfterParsing::SimpleChange(Box::new(
                     ReadResult::NewSource(PostgresMetadata::new(Some(transaction_id)).into()),
                 ))]
             }
-            EventType::Commit { .. } => vec![PgEventAfterParsing::SimpleChange(Box::new(
-                ReadResult::FinishedSource {
-                    commit_possibility: CommitPossibility::Possible,
-                },
-            ))],
+            // Past the commit record: resuming from there skips the
+            // transaction, which has been delivered in full.
+            EventType::Commit { end_lsn, .. } => Self::advance_to(end_lsn.value(), offsets),
             EventType::Truncate {
                 tables: tables_from_event,
                 ..
@@ -4050,14 +4345,14 @@ impl WalReader {
                                 &old_data,
                                 table_ctx,
                             ),
-                            emit_offset(total_entries_read),
+                            offsets.next_row(),
                         ),
                     )));
                 }
                 result.push(PgEventAfterParsing::SimpleChange(Box::new(
                     ReadResult::Data(
                         Self::parse_values_from_event(DataEventType::Insert, &new_data, table_ctx),
-                        emit_offset(total_entries_read),
+                        offsets.next_row(),
                     ),
                 )));
                 result
@@ -4081,7 +4376,7 @@ impl WalReader {
                 }
                 let ctx = Self::parse_values_from_event(event_type, &data, table_ctx);
                 vec![PgEventAfterParsing::SimpleChange(Box::new(
-                    ReadResult::Data(ctx, emit_offset(total_entries_read)),
+                    ReadResult::Data(ctx, offsets.next_row()),
                 ))]
             }
             _ => Vec::new(),
@@ -4090,27 +4385,84 @@ impl WalReader {
 
     fn get_next_records(
         &mut self,
-        total_entries_read: &mut usize,
+        offsets: &mut OffsetTracker,
     ) -> Result<Vec<PgEventAfterParsing>, ReadError> {
+        let finished = || {
+            Ok(vec![PgEventAfterParsing::SimpleChange(Box::new(
+                ReadResult::Finished,
+            ))])
+        };
+        if self.finish_after_transaction && !self.in_transaction {
+            return finished();
+        }
         let table_ctx = &self.table_ctx;
         let is_append_only = self.is_append_only;
+        // Never cancelled: reads the rest of a started transaction on stop.
+        let drain_token = CancellationToken::new();
         self.runtime.block_on(async {
             loop {
-                // Our slot is temporary: a disconnected session loses both the
-                // slot and its retained WAL. The SDK's automatic reconnect can
-                // recreate it at a newer LSN, silently skipping changes. Surface
-                // the failure so a restart takes a fresh consistent snapshot.
-                match self.stream.next_event(&self.cancel_token).await {
+                // A disconnected session isn't reconnected here: a temporary
+                // slot is lost with its retained WAL, and the SDK's automatic
+                // reconnect could recreate it at a newer LSN, silently skipping
+                // changes. Surface the failure so a restart takes a fresh
+                // consistent snapshot, or, with a slot managed by the user,
+                // continues from the persisted position.
+                let next_event = if self.finish_after_transaction {
+                    if let Ok(next_event) = tokio::time::timeout(
+                        TRANSACTION_DRAIN_TIMEOUT,
+                        self.stream.next_event(&drain_token),
+                    )
+                    .await
+                    {
+                        next_event
+                    } else {
+                        warn!(
+                            "The rest of the transaction didn't arrive within {} s, \
+                             stopping in the middle of it",
+                            TRANSACTION_DRAIN_TIMEOUT.as_secs()
+                        );
+                        return finished();
+                    }
+                } else {
+                    // The replication stream sends the confirmed position to
+                    // the server only while it is read, and then only now and
+                    // then: wake up regularly to send it, so that positions
+                    // confirmed by checkpoints reach the server even when the
+                    // table is idle. Dropping a pending read is safe.
+                    self.stream.maybe_send_feedback().await;
+                    if let Ok(next_event) = tokio::time::timeout(
+                        STATUS_UPDATE_CHECK_PERIOD,
+                        self.stream.next_event(&self.cancel_token),
+                    )
+                    .await
+                    {
+                        next_event
+                    } else {
+                        if let Some(events) = Self::on_idle(
+                            &self.stream,
+                            self.in_transaction,
+                            self.confirm_on_receipt,
+                            offsets,
+                        ) {
+                            return Ok(events);
+                        }
+                        continue;
+                    }
+                };
+                match next_event {
                     Ok(event) => {
-                        self.stream
-                            .shared_lsn_feedback
-                            .update_applied_lsn(event.lsn.value());
-                        let parsed_events = Self::parse_incoming_event(
-                            table_ctx,
-                            is_append_only,
-                            event,
-                            total_entries_read,
-                        )?;
+                        if self.confirm_on_receipt {
+                            self.stream
+                                .shared_lsn_feedback
+                                .update_applied_lsn(event.lsn.value());
+                        }
+                        match event.event_type {
+                            EventType::Begin { .. } => self.in_transaction = true,
+                            EventType::Commit { .. } => self.in_transaction = false,
+                            _ => {}
+                        }
+                        let parsed_events =
+                            Self::parse_incoming_event(table_ctx, is_append_only, event, offsets)?;
                         if !parsed_events.is_empty() {
                             return Ok(parsed_events);
                         }
@@ -4118,10 +4470,16 @@ impl WalReader {
                     Err(e @ pg_walstream::ReplicationError::Cancelled(_)) => {
                         // Only explicit cancellation is a graceful end of stream.
                         if self.cancel_token.is_cancelled() {
+                            if self.in_transaction && offsets.tracks_wal_position() {
+                                // The position saved on stop must not fall
+                                // inside a transaction: deliver the rest of it
+                                // first. It is already decoded, so it follows
+                                // right away.
+                                self.finish_after_transaction = true;
+                                continue;
+                            }
                             info!("Cancelled, shutting down gracefully");
-                            return Ok(vec![PgEventAfterParsing::SimpleChange(Box::new(
-                                ReadResult::Finished,
-                            ))]);
+                            return finished();
                         }
                         return Err(PostgresError::Replication(ReplicationError::from(e)).into());
                     }
@@ -4137,8 +4495,9 @@ impl WalReader {
 pub struct ReplicationSettings {
     pub connection_string: String,
     pub publication_name: String,
+    /// A logical replication slot created and managed by the user. Without
+    /// it, the reader creates a temporary slot of its own.
     pub replication_slot_name: Option<String>,
-    pub snapshot_name: Option<String>,
 }
 
 pub struct PsqlReader {
@@ -4148,7 +4507,7 @@ pub struct PsqlReader {
     wal_reader: Option<WalReader>,
     collection_keys: HashSet<Option<Vec<Value>>>,
     is_initialized: bool,
-    total_entries_read: usize,
+    offsets: OffsetTracker,
     stop: StopSignal,
 }
 
@@ -4392,6 +4751,205 @@ fn is_pathway_type_compatible_with_pg_udt(
     }
 }
 
+fn ensure_schema_exists(client: &mut PsqlClient, schema: &str) -> Result<(), ReplicationError> {
+    let schema_rows = client.query("SELECT 1 FROM pg_namespace WHERE nspname = $1", &[&schema])?;
+    if schema_rows.is_empty() {
+        return Err(ReplicationError::ReaderSchemaDoesNotExist {
+            schema: schema.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// The columns of the table's primary key, in the key's order; empty when
+/// the table has none.
+fn select_primary_key(
+    client: &mut PsqlClient,
+    schema: &str,
+    table: &str,
+) -> Result<Vec<String>, ReplicationError> {
+    let pk_query = "
+        SELECT kcu.column_name
+        FROM information_schema.table_constraints tc
+        JOIN information_schema.key_column_usage kcu
+            ON tc.constraint_name = kcu.constraint_name
+        AND tc.table_schema    = kcu.table_schema
+        AND tc.table_name      = kcu.table_name
+        WHERE tc.constraint_type = 'PRIMARY KEY'
+        AND tc.table_schema = $1
+        AND tc.table_name   = $2
+        ORDER BY kcu.ordinal_position
+    ";
+    let pk_rows = client.query(pk_query, &[&schema, &table])?;
+    Ok(pk_rows.iter().map(|r| r.get::<_, String>(0)).collect())
+}
+
+/// A PostgreSQL type as the schema deduction sees it: its name and its
+/// `pg_type.typtype` kind (`b` for base types, `e` for enums, ...), with
+/// any `DOMAIN` already resolved to its base type.
+#[derive(Debug, Clone, Copy)]
+struct CatalogType<'a> {
+    name: &'a str,
+    kind: &'a str,
+}
+
+/// The Pathway type the reader produces for a scalar PostgreSQL type, as
+/// documented in the read-side type conversion table. `None` when the reader
+/// has no mapping for it.
+fn deduced_scalar_type(column_type: CatalogType) -> Option<Type> {
+    if column_type.kind == "e" {
+        // ENUM labels are read as their raw strings.
+        return Some(Type::String);
+    }
+    let type_ = match column_type.name {
+        "bool" => Type::Bool,
+        "int2" | "int4" | "int8" | "oid" => Type::Int,
+        "float4" | "float8" | "numeric" => Type::Float,
+        "text" | "varchar" | "bpchar" | "name" | "uuid" | "inet" | "cidr" | "macaddr"
+        | "macaddr8" | "geometry" | "geography" | "citext" | "ltree" | "lquery" | "ltxtquery" => {
+            Type::String
+        }
+        "bytea" => Type::Bytes,
+        "json" | "jsonb" => Type::Json,
+        "timestamp" | "date" => Type::DateTimeNaive,
+        "timestamptz" => Type::DateTimeUtc,
+        "time" | "timetz" | "interval" => Type::Duration,
+        "vector" | "halfvec" => Type::Array(Some(1), Type::Float.into()),
+        _ => return None,
+    };
+    Some(type_)
+}
+
+/// The Pathway type deduced for a column. `element` is the element type when
+/// the column is an array, and `ndims` the number of dimensions the column
+/// was declared with. PostgreSQL doesn't enforce the declared dimensions, but
+/// they are the best available guess: a multidimensional array is read as
+/// nested lists. Array elements may always be `NULL`.
+///
+/// A type the reader is known to reject is an error. Any other type without
+/// a mapping (e.g. one coming from an extension) is deduced as `Any`, so
+/// that a single exotic column doesn't prevent the deduction.
+fn deduced_column_type(
+    column_type: CatalogType,
+    element: Option<CatalogType>,
+    ndims: i32,
+    nullable: bool,
+) -> Result<Type, ()> {
+    let deduced = if let Some(element) = element {
+        if KNOWN_UNSUPPORTED_PG_UDTS.contains(&element.name) {
+            return Err(());
+        }
+        deduced_scalar_type(element).map(|element_type| {
+            let mut type_ = Type::List(Type::Optional(element_type.into()).into());
+            for _ in 1..ndims.max(1) {
+                type_ = Type::List(type_.into());
+            }
+            type_
+        })
+    } else {
+        if KNOWN_UNSUPPORTED_PG_UDTS.contains(&column_type.name) {
+            return Err(());
+        }
+        deduced_scalar_type(column_type)
+    };
+    Ok(match deduced {
+        Some(type_) if nullable => Type::Optional(type_.into()),
+        Some(type_) => type_,
+        None => Type::Any,
+    })
+}
+
+/// Deduces the columns of a table from the PostgreSQL catalog: the
+/// PostgreSQL half of `schema=None` in `pw.io.postgres.read`. The types
+/// follow the reader's own type conversion, so the deduced schema is exactly
+/// what the reader can parse; the columns of the table's primary key are
+/// marked as such.
+pub fn explore_schema(
+    client: &mut PsqlClient,
+    schema_name: &str,
+    table_name: &str,
+) -> Result<Vec<ExploredField>, ReplicationError> {
+    ensure_schema_exists(client, schema_name)?;
+    // `pg_catalog` rather than `information_schema`: the latter has neither
+    // the type kinds (needed for enums), nor the element types of arrays,
+    // nor the declared array dimensions. A DOMAIN is replaced by its base
+    // type, which is what the reader receives on the wire. Every column is
+    // cast to a fixed type: the catalog column types differ between the
+    // PostgreSQL versions (e.g. `attndims` is `int2` since PostgreSQL 16).
+    let columns_query = "
+        SELECT
+            a.attname::text,
+            t.typname::text,
+            t.typtype::text,
+            e.typname::text,
+            e.typtype::text,
+            NOT (a.attnotnull OR (d.typtype = 'd' AND d.typnotnull)),
+            a.attndims::int4
+        FROM pg_catalog.pg_attribute a
+        JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_catalog.pg_type d ON d.oid = a.atttypid
+        JOIN pg_catalog.pg_type t
+            ON t.oid = CASE WHEN d.typtype = 'd' THEN d.typbasetype ELSE d.oid END
+        LEFT JOIN pg_catalog.pg_type e ON t.typcategory = 'A' AND e.oid = t.typelem
+        WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped
+        ORDER BY a.attnum
+    ";
+    let rows = client.query(columns_query, &[&schema_name, &table_name])?;
+    if rows.is_empty() {
+        return Err(ReplicationError::ReaderTableDoesNotExist {
+            schema: schema_name.to_string(),
+            table: table_name.to_string(),
+        });
+    }
+    let primary_key: HashSet<String> = select_primary_key(client, schema_name, table_name)?
+        .into_iter()
+        .collect();
+    if primary_key.is_empty() {
+        warn!(
+            "Table {schema_name}.{table_name} has no primary key, so the rows read from it \
+             get autogenerated ids"
+        );
+    }
+
+    let mut fields = Vec::with_capacity(rows.len());
+    let mut untyped_columns = Vec::new();
+    for row in &rows {
+        let name: String = row.get(0);
+        let column_type = CatalogType {
+            name: row.get(1),
+            kind: row.get(2),
+        };
+        let element = row
+            .get::<_, Option<&str>>(3)
+            .zip(row.get::<_, Option<&str>>(4))
+            .map(|(name, kind)| CatalogType { name, kind });
+        let type_ =
+            deduced_column_type(column_type, element, row.get(6), row.get(5)).map_err(|()| {
+                ReplicationError::UnreadableColumnType {
+                    schema: schema_name.to_string(),
+                    table: table_name.to_string(),
+                    column: name.clone(),
+                    udt: column_type.name.to_string(),
+                }
+            })?;
+        if type_ == Type::Any {
+            untyped_columns.push(format!("{name} ({})", column_type.name));
+        }
+        let mut field = ExploredField::new(name, type_);
+        field.primary_key = primary_key.contains(&field.name);
+        fields.push(field);
+    }
+    if !untyped_columns.is_empty() {
+        warn!(
+            "The PostgreSQL types of the columns {} of {schema_name}.{table_name} have no \
+             Pathway counterpart, so these columns are deduced as Any",
+            untyped_columns.join(", ")
+        );
+    }
+    Ok(fields)
+}
+
 impl PsqlReader {
     #[allow(clippy::too_many_lines)]
     pub fn new(
@@ -4524,6 +5082,9 @@ impl PsqlReader {
                     }
                 }
             }
+            if let Some(slot_name) = &replication_settings.replication_slot_name {
+                Self::validate_external_slot(&mut client, slot_name)?;
+            }
             Some(WalReader::new(
                 replication_settings,
                 table_ctx.clone(),
@@ -4531,6 +5092,13 @@ impl PsqlReader {
             )?)
         } else {
             None
+        };
+        let offsets = match &wal_reader {
+            Some(WalReader {
+                slot: WalSlot::External { .. },
+                ..
+            }) => OffsetTracker::tracking_wal_position(),
+            _ => OffsetTracker::default(),
         };
 
         let stop = StopSignal::new();
@@ -4547,9 +5115,55 @@ impl PsqlReader {
             wal_reader,
             collection_keys: HashSet::new(),
             is_initialized: false,
-            total_entries_read: 0,
+            offsets,
             stop,
         })
+    }
+
+    /// Checks that the replication slot given by the user can stream the
+    /// changes of a table in the database the reader is connected to.
+    fn validate_external_slot(
+        client: &mut PsqlClient,
+        slot_name: &str,
+    ) -> Result<(), ReplicationError> {
+        let rows = client.query(
+            "SELECT slot_type, plugin, database, current_database() \
+             FROM pg_replication_slots WHERE slot_name = $1",
+            &[&slot_name],
+        )?;
+        let Some(row) = rows.first() else {
+            return Err(ReplicationError::ReplicationSlotNotFound {
+                name: slot_name.to_string(),
+            });
+        };
+        let slot_type: Option<String> = row.get(0);
+        let plugin: Option<String> = row.get(1);
+        let database: Option<String> = row.get(2);
+        let current_database: String = row.get(3);
+        let incompatible = |reason: String| ReplicationError::ReplicationSlotIncompatible {
+            name: slot_name.to_string(),
+            reason,
+        };
+        if slot_type.as_deref() != Some("logical") {
+            return Err(incompatible(
+                "it is a physical slot, while reading the changes of a table \
+                 requires a logical one"
+                    .to_string(),
+            ));
+        }
+        if plugin.as_deref() != Some("pgoutput") {
+            return Err(incompatible(format!(
+                "it uses the output plugin '{}', while the connector requires 'pgoutput'",
+                plugin.unwrap_or_default()
+            )));
+        }
+        if database.as_deref() != Some(current_database.as_str()) {
+            return Err(incompatible(format!(
+                "it belongs to the database '{}', while the table is in '{current_database}'",
+                database.unwrap_or_default()
+            )));
+        }
+        Ok(())
     }
 
     fn validate_table_schema(
@@ -4561,15 +5175,7 @@ impl PsqlReader {
         // surfaces as a misleading "Fields not found" (the columns
         // query returns an empty set regardless of whether the table
         // exists or the schema does).
-        let schema_rows = client.query(
-            "SELECT 1 FROM pg_namespace WHERE nspname = $1",
-            &[&table_ctx.schema_name],
-        )?;
-        if schema_rows.is_empty() {
-            return Err(ReplicationError::ReaderSchemaDoesNotExist {
-                schema: table_ctx.schema_name.clone(),
-            });
-        }
+        ensure_schema_exists(client, &table_ctx.schema_name)?;
         let columns_query = "
             SELECT column_name, udt_name
             FROM information_schema.columns
@@ -4632,21 +5238,8 @@ impl PsqlReader {
         }
 
         if !is_append_only {
-            let pk_query = "
-                SELECT kcu.column_name
-                FROM information_schema.table_constraints tc
-                JOIN information_schema.key_column_usage kcu
-                    ON tc.constraint_name = kcu.constraint_name
-                AND tc.table_schema    = kcu.table_schema
-                AND tc.table_name      = kcu.table_name
-                WHERE tc.constraint_type = 'PRIMARY KEY'
-                AND tc.table_schema = $1
-                AND tc.table_name   = $2
-                ORDER BY kcu.ordinal_position
-            ";
-            let pk_rows =
-                client.query(pk_query, &[&table_ctx.schema_name, &table_ctx.table_name])?;
-            let actual_pk: Vec<String> = pk_rows.iter().map(|r| r.get::<_, String>(0)).collect();
+            let actual_pk =
+                select_primary_key(client, &table_ctx.schema_name, &table_ctx.table_name)?;
 
             if actual_pk.is_empty() {
                 return Err(ReplicationError::NoPrimaryKey {
@@ -4675,22 +5268,106 @@ impl PsqlReader {
     }
 
     fn initialize_prepared_records(&mut self) -> Result<(), ReadError> {
-        self.prepared_records = Self::read_prepared_records(
-            &mut self.client,
-            &self.table_ctx,
-            self.wal_reader
-                .as_ref()
-                .map(|wr| wr.effective_snapshot_name.clone()),
-            &mut self.total_entries_read,
-        )?;
+        let Some(wal_reader) = self.wal_reader.as_mut() else {
+            // Static mode: a one-time read of the current table contents.
+            self.prepared_records = Self::read_prepared_records(
+                &mut self.client,
+                &self.table_ctx,
+                None,
+                &mut self.offsets,
+            )?;
+            self.is_initialized = true;
+            return Ok(());
+        };
 
-        if let Some(ref mut wal_reader) = self.wal_reader {
-            wal_reader.start_replication()?;
+        match &wal_reader.slot {
+            WalSlot::Temporary { snapshot_name } => {
+                // The snapshot exported by the slot holds the table as of the
+                // position streaming starts from.
+                self.prepared_records = Self::read_prepared_records(
+                    &mut self.client,
+                    &self.table_ctx,
+                    Some(snapshot_name.clone()),
+                    &mut self.offsets,
+                )?;
+                wal_reader.start_replication(None)?;
+            }
+            WalSlot::External {
+                name,
+                resume_lsn: Some(resume_lsn),
+            } => {
+                // The table state up to `resume_lsn` is restored by
+                // persistence: only the changes after it are streamed.
+                let resume_lsn = *resume_lsn;
+                info!(
+                    "Resuming the replication slot '{name}' from the persisted position {}",
+                    format_lsn(resume_lsn)
+                );
+                wal_reader.check_external_slot_position(resume_lsn)?;
+                if !wal_reader.is_append_only {
+                    self.collection_keys =
+                        Self::select_collection_keys(&mut self.client, &self.table_ctx)?;
+                }
+                self.offsets.set_wal_lsn(resume_lsn);
+                wal_reader.start_replication(Some(resume_lsn))?;
+            }
+            WalSlot::External {
+                resume_lsn: None, ..
+            } => {
+                let (snapshot_connection, snapshot_name, consistent_point) =
+                    wal_reader.export_snapshot()?;
+                self.offsets.set_wal_lsn(consistent_point);
+                let prepared_records = Self::read_prepared_records(
+                    &mut self.client,
+                    &self.table_ctx,
+                    Some(snapshot_name),
+                    &mut self.offsets,
+                );
+                {
+                    // The snapshot has been read (or failed to); closing the
+                    // connection drops its temporary slot.
+                    let _guard = wal_reader.runtime.enter();
+                    drop(snapshot_connection);
+                }
+                self.prepared_records = prepared_records?;
+                wal_reader.check_external_slot_position(consistent_point)?;
+                wal_reader.start_replication(Some(consistent_point))?;
+            }
         }
 
         self.is_initialized = true;
 
         Ok(())
+    }
+
+    /// The primary keys of the rows currently in the table.
+    ///
+    /// A resumed reader needs them to handle a `TRUNCATE`, which carries no
+    /// rows: the keys it emitted before the restart are gone with the previous
+    /// run. Streaming continues from an earlier position than the one read
+    /// here, but the changes in between keep the set right: the inserts it
+    /// already holds are added again and the deletions remove their keys. The
+    /// rows removed by a `TRUNCATE` while the reader was stopped are the
+    /// exception: they are neither here nor deleted later.
+    fn select_collection_keys(
+        client: &mut PsqlClient,
+        table_ctx: &TableContext,
+    ) -> Result<HashSet<Option<Vec<Value>>>, ReadError> {
+        let Some(key_field_names) = table_ctx.key_field_names.as_deref() else {
+            return Ok(HashSet::new());
+        };
+        let mut keys_ctx = table_ctx.clone();
+        keys_ctx
+            .value_fields
+            .retain(|field| key_field_names.contains(&field.name));
+        let rows = Self::select_prepared_records(client, &keys_ctx, &mut OffsetTracker::default())?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| match row {
+                ReadResult::Data(ReaderContext::Diff((_, key, _)), _) => Some(key),
+                _ => None,
+            })
+            .collect())
     }
 
     fn quote_literal(value: &str) -> String {
@@ -4701,7 +5378,7 @@ impl PsqlReader {
         client: &mut PsqlClient,
         table_ctx: &TableContext,
         snapshot_name: Option<String>,
-        total_entries_read: &mut usize,
+        offsets: &mut OffsetTracker,
     ) -> Result<Vec<ReadResult>, ReadError> {
         let has_txn = snapshot_name.is_some();
         if let Some(snapshot_name) = snapshot_name {
@@ -4717,8 +5394,7 @@ impl PsqlReader {
                 return Err(e.into());
             }
         }
-        let prepared_records =
-            Self::select_prepared_records(client, table_ctx, total_entries_read)?;
+        let prepared_records = Self::select_prepared_records(client, table_ctx, offsets)?;
         if has_txn {
             client.execute("COMMIT;", &[])?;
         }
@@ -4967,7 +5643,7 @@ impl PsqlReader {
     fn select_prepared_records(
         client: &mut PsqlClient,
         table_ctx: &TableContext,
-        total_entries_read: &mut usize,
+        offsets: &mut OffsetTracker,
     ) -> Result<Vec<ReadResult>, ReadError> {
         let select_all_query = format!(
             "SELECT {} FROM {}.{}",
@@ -5022,10 +5698,11 @@ impl PsqlReader {
 
             let reader_context =
                 ReaderContext::from_diff(DataEventType::Insert, key_parts, parsed_row_value.into());
-            prepared_records.push(ReadResult::Data(
-                reader_context,
-                emit_offset(total_entries_read),
-            ));
+            prepared_records.push(ReadResult::Data(reader_context, offsets.next_row()));
+        }
+        if offsets.tracks_wal_position() {
+            // Save the position even when the table is empty.
+            prepared_records.push(offsets.position_entry());
         }
         prepared_records.push(ReadResult::FinishedSource {
             commit_possibility: CommitPossibility::Possible,
@@ -5041,8 +5718,37 @@ impl Reader for PsqlReader {
         Some(self.stop.clone())
     }
 
-    fn seek(&mut self, _frontier: &OffsetAntichain) -> Result<(), ReadError> {
-        Err(ReadError::PersistenceNotSupported(StorageType::Postgres))
+    fn seek(&mut self, frontier: &OffsetAntichain) -> Result<(), ReadError> {
+        let Some(wal_reader) = self.wal_reader.as_mut() else {
+            return Err(ReadError::PersistenceNotSupported(StorageType::Postgres));
+        };
+        let WalSlot::External { resume_lsn, .. } = &mut wal_reader.slot else {
+            return Err(ReplicationError::PersistenceRequiresReplicationSlot.into());
+        };
+        match frontier.get_offset(&OffsetKey::Postgres) {
+            Some(OffsetValue::PostgresWalPosition { lsn, entries_read }) => {
+                *resume_lsn = Some(*lsn);
+                self.offsets.set_wal_lsn(*lsn);
+                self.offsets.entries_read =
+                    usize::try_from(*entries_read).expect("entries count must fit into usize");
+            }
+            Some(other) => {
+                error!("Unexpected offset type for the PostgreSQL reader: {other:?}");
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    fn take_deferred_ack_worker(&mut self) -> Option<Box<dyn DeferredAckWorker>> {
+        let wal_reader = self.wal_reader.as_mut()?;
+        if !matches!(wal_reader.slot, WalSlot::External { .. }) {
+            return None;
+        }
+        wal_reader.confirm_on_receipt = false;
+        Some(Box::new(PsqlDeferredAckWorker {
+            lsn_feedback: wal_reader.stream.shared_lsn_feedback.clone(),
+        }))
     }
 
     fn read(&mut self) -> Result<ReadResult, ReadError> {
@@ -5066,9 +5772,11 @@ impl Reader for PsqlReader {
             while self.prepared_records.is_empty() {
                 let mut parsed_pg_events = Vec::new();
                 while parsed_pg_events.is_empty() {
-                    parsed_pg_events = wal_reader.get_next_records(&mut self.total_entries_read)?;
+                    parsed_pg_events = wal_reader.get_next_records(&mut self.offsets)?;
                 }
-                for event in parsed_pg_events {
+                // `prepared_records` is a stack: push in reverse to emit the
+                // events in their original order.
+                for event in parsed_pg_events.into_iter().rev() {
                     // TODO: have a clearer invariant here (truncate can only be the single item)
                     if let PgEventAfterParsing::SimpleChange(prepared_record) = event {
                         self.prepared_records.push(*prepared_record);
@@ -5080,7 +5788,7 @@ impl Reader for PsqlReader {
                                     key.clone(),
                                     HashMap::new().into(),
                                 )),
-                                emit_offset(&mut self.total_entries_read),
+                                self.offsets.next_row(),
                             ));
                         }
                     }
@@ -5094,6 +5802,31 @@ impl Reader for PsqlReader {
 
     fn storage_type(&self) -> StorageType {
         StorageType::Postgres
+    }
+}
+
+/// Confirms the WAL positions covered by a durable checkpoint to the
+/// replication slot managed by the user, so that `PostgreSQL` can recycle the
+/// WAL before them. A position is never confirmed earlier: a restart resumes
+/// from the checkpoint, and `PostgreSQL` can't stream from before the
+/// confirmed position anymore.
+pub struct PsqlDeferredAckWorker {
+    lsn_feedback: Arc<SharedLsnFeedback>,
+}
+
+impl DeferredAckWorker for PsqlDeferredAckWorker {
+    fn ack_up_to(&mut self, frontier: &OffsetAntichain) {
+        match frontier.get_offset(&OffsetKey::Postgres) {
+            // Only an atomic store: the replication stream sends it to the
+            // server with its next status update.
+            Some(OffsetValue::PostgresWalPosition { lsn, .. }) => {
+                self.lsn_feedback.update_applied_lsn(*lsn);
+            }
+            Some(other) => {
+                error!("Unexpected offset type in the PostgreSQL ack frontier: {other:?}");
+            }
+            None => {}
+        }
     }
 }
 
@@ -5143,6 +5876,107 @@ mod tests {
         assert!(PsqlReader::precise_array(value.clone(), Some(&2), &Type::Int).is_ok());
         for rank in [0, 1, 3] {
             assert!(PsqlReader::precise_array(value.clone(), Some(&rank), &Type::Int).is_err());
+        }
+    }
+
+    mod schema_deduction {
+        use super::super::{deduced_column_type, CatalogType};
+        use super::Type;
+
+        fn base(name: &str) -> CatalogType<'_> {
+            CatalogType { name, kind: "b" }
+        }
+
+        fn deduce(name: &str, nullable: bool) -> Result<Type, ()> {
+            deduced_column_type(base(name), None, 0, nullable)
+        }
+
+        #[test]
+        fn scalar_types_follow_the_reader_conversion() {
+            let cases = [
+                ("bool", Type::Bool),
+                ("int2", Type::Int),
+                ("int4", Type::Int),
+                ("int8", Type::Int),
+                ("oid", Type::Int),
+                ("float4", Type::Float),
+                ("float8", Type::Float),
+                ("numeric", Type::Float),
+                ("text", Type::String),
+                ("varchar", Type::String),
+                ("bpchar", Type::String),
+                ("uuid", Type::String),
+                ("inet", Type::String),
+                ("macaddr8", Type::String),
+                ("geometry", Type::String),
+                ("bytea", Type::Bytes),
+                ("jsonb", Type::Json),
+                ("timestamp", Type::DateTimeNaive),
+                ("date", Type::DateTimeNaive),
+                ("timestamptz", Type::DateTimeUtc),
+                ("time", Type::Duration),
+                ("timetz", Type::Duration),
+                ("interval", Type::Duration),
+                ("vector", Type::Array(Some(1), Type::Float.into())),
+            ];
+            for (name, expected) in cases {
+                assert_eq!(deduce(name, false), Ok(expected.clone()), "{name}");
+                assert_eq!(
+                    deduce(name, true),
+                    Ok(Type::Optional(expected.into())),
+                    "nullable {name}"
+                );
+            }
+        }
+
+        #[test]
+        fn enums_are_deduced_as_strings() {
+            let mood = CatalogType {
+                name: "mood",
+                kind: "e",
+            };
+            assert_eq!(deduced_column_type(mood, None, 0, false), Ok(Type::String));
+            assert_eq!(
+                deduced_column_type(base("_mood"), Some(mood), 1, false),
+                Ok(Type::List(Type::Optional(Type::String.into()).into()))
+            );
+        }
+
+        #[test]
+        fn arrays_nest_lists_by_the_declared_dimensions() {
+            let elements = Type::Optional(Type::Int.into());
+            let one_dim = Type::List(elements.into());
+            // Arrays created e.g. by CREATE TABLE AS have no declared
+            // dimensions: they are read as one-dimensional.
+            for ndims in [0, 1] {
+                assert_eq!(
+                    deduced_column_type(base("_int4"), Some(base("int4")), ndims, false),
+                    Ok(one_dim.clone())
+                );
+            }
+            assert_eq!(
+                deduced_column_type(base("_int4"), Some(base("int4")), 2, true),
+                Ok(Type::Optional(Type::List(one_dim.into()).into()))
+            );
+        }
+
+        #[test]
+        fn types_the_reader_rejects_fail_the_deduction() {
+            assert_eq!(deduce("money", true), Err(()));
+            assert_eq!(
+                deduced_column_type(base("_money"), Some(base("money")), 1, true),
+                Err(())
+            );
+        }
+
+        #[test]
+        fn types_without_a_mapping_are_deduced_as_any() {
+            // Not wrapped in Optional even when nullable: Any covers None.
+            assert_eq!(deduce("hstore", true), Ok(Type::Any));
+            assert_eq!(
+                deduced_column_type(base("_hstore"), Some(base("hstore")), 1, false),
+                Ok(Type::Any)
+            );
         }
     }
 }

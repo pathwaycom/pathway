@@ -443,7 +443,12 @@ pub fn new_filesystem_reader(
     object_pattern: &str,
     is_persisted: bool,
 ) -> Result<PosixLikeReader, ReadError> {
-    let scanner = FilesystemScanner::new(path, object_pattern, ShardSelector::new(0, 1))?;
+    let scanner = FilesystemScanner::new(
+        path,
+        object_pattern,
+        ShardSelector::new(0, 1),
+        streaming_mode,
+    )?;
     let tokenizer = BufReaderTokenizer::new(read_method);
     PosixLikeReader::new(
         Box::new(scanner),
@@ -461,7 +466,12 @@ pub fn new_csv_filesystem_reader(
     object_pattern: &str,
     is_persisted: bool,
 ) -> Result<PosixLikeReader, ReadError> {
-    let scanner = FilesystemScanner::new(path, object_pattern, ShardSelector::new(0, 1))?;
+    let scanner = FilesystemScanner::new(
+        path,
+        object_pattern,
+        ShardSelector::new(0, 1),
+        streaming_mode,
+    )?;
     let tokenizer = CsvTokenizer::new(parser_builder);
     PosixLikeReader::new(
         Box::new(scanner),

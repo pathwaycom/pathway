@@ -1,11 +1,11 @@
 // Copyright © 2026 Pathway
 
 use pyo3::exceptions::PyValueError;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyString};
 use std::any::type_name;
 use std::borrow::Borrow;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use log::warn;
@@ -30,12 +30,16 @@ use pyo3::prelude::*;
 pub struct PythonReaderBuilder {
     subject: Py<PythonSubject>,
     schema: HashMap<String, Type>,
+    formatted_fields: HashSet<String>,
     stop: StopSignal,
 }
 
 pub struct PythonReader {
     subject: Py<PythonSubject>,
     schema: HashMap<String, Type>,
+    /// Fields with a date-time format: their strings are passed on as they
+    /// are, to be parsed with the format.
+    formatted_fields: HashSet<String>,
     total_entries_read: u64,
     current_external_offset: Arc<[u8]>,
     is_initialized: bool,
@@ -47,7 +51,11 @@ pub struct PythonReader {
 }
 
 impl PythonReaderBuilder {
-    pub fn new(subject: Py<PythonSubject>, schema: HashMap<String, Type>) -> Self {
+    pub fn new(
+        subject: Py<PythonSubject>,
+        schema: HashMap<String, Type>,
+        formatted_fields: HashSet<String>,
+    ) -> Self {
         let stop = StopSignal::new();
         // A subject waiting in its `read` is woken by `_interrupt_read`.
         let interrupt_read = Python::attach(|py| subject.borrow(py).interrupt_read.clone_ref(py));
@@ -61,6 +69,7 @@ impl PythonReaderBuilder {
         Self {
             subject,
             schema,
+            formatted_fields,
             stop,
         }
     }
@@ -72,12 +81,14 @@ impl ReaderBuilder for PythonReaderBuilder {
         let Self {
             subject,
             schema,
+            formatted_fields,
             stop,
         } = *self;
 
         Ok(Box::new(PythonReader {
             subject,
             schema,
+            formatted_fields,
             python_thread_state,
             total_entries_read: 0,
             is_initialized: false,
@@ -227,9 +238,16 @@ impl Reader for PythonReader {
             let mut values = HashMap::with_capacity(objects.len());
             for (name, ob) in objects {
                 let dtype = self.schema.get(&name).unwrap_or(&Type::Any); // Any for special values
-                let value = extract_value(ob.bind(py), dtype).map_err(|err| {
+                let ob = ob.bind(py);
+                if self.formatted_fields.contains(&name) {
+                    if let Ok(raw_value) = ob.cast::<PyString>() {
+                        values.insert(name, Ok(Value::from(raw_value.to_str()?)));
+                        continue;
+                    }
+                }
+                let value = extract_value(ob, dtype).map_err(|err| {
                     Box::new(Self::conversion_error(
-                        ob.bind(py),
+                        ob,
                         name.clone(),
                         dtype.clone(),
                         &err,

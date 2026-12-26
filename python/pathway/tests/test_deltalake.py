@@ -14,7 +14,7 @@ import pytest
 from deltalake import DeltaTable, write_deltalake
 
 import pathway as pw
-from pathway.internals import api
+from pathway.internals import api, dtype as dt
 from pathway.internals.parse_graph import G
 from pathway.io.deltalake import _PATHWAY_COLUMN_META_FIELD
 from pathway.tests.utils import (
@@ -688,15 +688,53 @@ def test_deltalake_schema_mismatch_with_optionality(
 
 
 @only_with_license_key
-def test_deltalake_fails_to_reconstruct_schema(tmp_path: pathlib.Path):
-    data = [{"k": 1, "v": "one"}, {"k": 2, "v": "two"}, {"k": 3, "v": "three"}]
-    df = pd.DataFrame(data).set_index("k")
+def test_deltalake_deduces_schema_of_table_written_by_other_tools(
+    tmp_path: pathlib.Path,
+):
+    schema = pa.schema(
+        [
+            pa.field("k", pa.int32(), nullable=False),
+            pa.field("v", pa.string()),
+            pa.field("price", pa.float64()),
+            pa.field("tags", pa.list_(pa.string())),
+        ]
+    )
+    rows = pa.Table.from_pylist(
+        [
+            {"k": 1, "v": "one", "price": 1.5, "tags": ["a"]},
+            {"k": 2, "v": None, "price": None, "tags": []},
+        ],
+        schema=schema,
+    )
     lake_path = tmp_path / "lake"
-    write_deltalake(lake_path, df)
-    with pytest.raises(
-        ValueError,
-        match="No Pathway table schema is stored in the given Delta table's metadata",
-    ):
+    # Such a table has no primary key, so the reader needs it to be append-only.
+    write_deltalake(lake_path, rows, configuration={"delta.appendOnly": "true"})
+
+    table = pw.io.deltalake.read(lake_path, mode="static")
+    assert dict(table.schema._dtypes()) == {
+        "k": dt.INT,
+        "v": dt.Optional(dt.STR),
+        "price": dt.Optional(dt.FLOAT),
+        "tags": dt.Optional(dt.List(dt.Optional(dt.STR))),
+    }
+    output_path = tmp_path / "output.jsonl"
+    pw.io.jsonlines.write(table, output_path)
+    run_all()
+    with open(output_path) as f:
+        result = sorted(
+            ((r["k"], r["v"], r["price"], r["tags"]) for r in map(json.loads, f)),
+        )
+    assert result == [(1, "one", 1.5, ["a"]), (2, None, None, [])]
+
+
+def test_deltalake_schema_deduction_rejects_struct_columns(tmp_path: pathlib.Path):
+    schema = pa.schema(
+        [pa.field("k", pa.int64()), pa.field("s", pa.struct([("a", pa.int64())]))]
+    )
+    rows = pa.Table.from_pylist([{"k": 1, "s": {"a": 1}}], schema=schema)
+    lake_path = tmp_path / "lake"
+    write_deltalake(lake_path, rows)
+    with pytest.raises(ValueError, match=r"column \"s\".*explicit schema"):
         pw.io.deltalake.read(lake_path)
 
 

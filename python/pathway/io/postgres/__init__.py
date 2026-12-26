@@ -17,6 +17,7 @@ from pathway.internals.table_io import table_from_datasource
 from pathway.internals.trace import trace_user_frame
 from pathway.io._utils import (
     SNAPSHOT_OUTPUT_TABLE_TYPE,
+    explore_schema,
     get_column_index,
     init_mode_from_str,
     read_schema,
@@ -235,7 +236,6 @@ def _construct_replication_settings(
     postgres_settings: dict,
     publication_name: str | None,
     replication_slot_name: str | None,
-    snapshot_name: str | None,
 ):
     # static mode doesn't require replication slots
     if mode == "static":
@@ -245,26 +245,19 @@ def _construct_replication_settings(
             raise ValueError(
                 "'replication_slot_name' is not needed for the static mode"
             )
-        if snapshot_name is not None:
-            raise ValueError("'snapshot_name' is not needed for the static mode")
         return None
     if publication_name is None:
         raise ValueError("'publication_name' is required for the streaming mode")
+    if replication_slot_name is not None and not replication_slot_name:
+        raise ValueError("'replication_slot_name' must not be empty")
 
-    # streaming mode: user provides publication, we create the slot
-    replication_slot_defined = replication_slot_name is None
-    snapshot_name_defined = snapshot_name is None
-    if replication_slot_defined != snapshot_name_defined:
-        raise ValueError(
-            "Either none or both of 'replication_slot_name', 'snapshot_name' must be specified"
-        )
-
+    # streaming mode: user provides publication, and either the slot is
+    # provided by the user or the connector creates a temporary one
     return api.PsqlReplicationSettings(
         connection_string=(
             _replication_connection_string_from_settings(postgres_settings)
         ),
         publication_name=publication_name,
-        snapshot_name=snapshot_name,
         replication_slot_name=replication_slot_name,
     )
 
@@ -274,11 +267,12 @@ def _construct_replication_settings(
 def read(
     postgres_settings: dict,
     table_name: str,
-    schema: type[Schema],
+    schema: type[Schema] | None = None,
     *,
     mode: Literal["streaming", "static"] = "streaming",
     is_append_only: bool = False,
     publication_name: str | None = None,
+    replication_slot_name: str | None = None,
     schema_name: str | None = "public",
     autocommit_duration_ms: int | None = 1500,
     name: str | None = None,
@@ -304,7 +298,9 @@ def read(
     and then begins consuming the PostgreSQL write-ahead log (WAL), applying incremental
     changes on top of that snapshot. Because the replication slot is temporary,
     PostgreSQL will automatically drop it once the connection is closed (i.e., when the
-    program terminates).
+    program terminates). The connector can also stream the changes from a replication
+    slot you create and manage yourself, passed as ``replication_slot_name``: this
+    is what makes the connector work with persistence, see below.
 
     To enable replication, a publication must be created in the database beforehand:
 
@@ -341,7 +337,14 @@ def read(
             reserved words round-trip as-is.
         schema: Pathway Live Data Framework schema describing the table's columns and their types.
             Column names may be any PostgreSQL identifier for the same reason
-            as ``table_name``.
+            as ``table_name``. If omitted, the schema is deduced from the
+            PostgreSQL catalog when the table is constructed: every column of
+            the table is read, its type follows the type conversion table of
+            the input connector, nullable columns become optional, and the
+            columns of the table's primary key are marked as primary keys.
+            The deduced schema is logged, so it can be copied into the code
+            and refined there. See the *Schema deduction* section below for
+            the details and restrictions.
         mode: Polling mode for the connector. Accepted values are ``"streaming"``
             (default) and ``"static"``. In ``"streaming"`` mode, the connector tracks
             changes in the table via the WAL, reflecting insertions, updates, deletions,
@@ -356,6 +359,13 @@ def read(
             truncation or modification is encountered, an error is raised.
         publication_name: Name of the PostgreSQL publication that covers the target
             table. Required when ``mode="streaming"``.
+        replication_slot_name: Name of a logical replication slot, created by you with
+            the ``pgoutput`` plugin, to stream the changes from in ``"streaming"`` mode.
+            If not given, the connector uses a temporary slot of its own. Persistence
+            requires this parameter: the connector then resumes from the last persisted
+            position in the write-ahead log instead of reading the whole table again.
+            You are responsible for the slot's lifecycle; see the section on
+            persistence below.
         schema_name: Name of the PostgreSQL schema in which the table resides.
             Defaults to ``"public"``; only needs to be changed when using a non-default
             schema.
@@ -430,14 +440,59 @@ def read(
     ...     publication_name="users_pub",
     ... )
 
-    There is no need to create a replication slot manually, and doing so is strongly
-    discouraged. A replication slot causes PostgreSQL to retain WAL segments until all
+    There is no need to create a replication slot manually unless you use persistence.
+    A replication slot causes PostgreSQL to retain WAL segments until all
     changes have been acknowledged by the consumer. If a slot is created but its LSN
     position is not advanced regularly, unacknowledged WAL can accumulate and eventually
-    exhaust disk space on the database server. To prevent this, the Pathway Live Data Framework manages the
+    exhaust disk space on the database server. To prevent this, by default the Pathway Live Data Framework manages the
     replication slot internally: it uses a temporary slot that is automatically dropped
     when the session ends, and continuously acknowledges processed LSN positions while
     the program is running.
+
+    A temporary slot disappears together with the program, so after a restart the
+    table is read from scratch, and the connector doesn't work with persistence. To
+    keep the progress between runs, create a logical replication slot with the
+    ``pgoutput`` plugin yourself and pass its name as ``replication_slot_name``:
+
+    .. code-block:: sql
+
+        SELECT pg_create_logical_replication_slot('users_slot', 'pgoutput');
+
+    >>> table = pw.io.postgres.read(
+    ...     postgres_settings=connection_string_parts,
+    ...     table_name="users",
+    ...     schema=UsersSchema,
+    ...     mode="streaming",
+    ...     publication_name="users_pub",
+    ...     replication_slot_name="users_slot",
+    ...     name="users_source",
+    ... )
+
+    With persistence enabled (for example, ``pw.run(persistence_config=...)``), the
+    first run reads the table as of some position in the write-ahead log and then
+    streams the changes after it; each persisted checkpoint saves the position of the
+    last transaction it covers. A restarted program doesn't read the table again: it
+    restores the state from persistence and continues streaming from the saved position,
+    so no change is lost. Changes that arrived after the last checkpoint are delivered
+    again. A position is acknowledged to PostgreSQL only once a checkpoint covers it,
+    and without persistence, as soon as the change is read. The connector fails to
+    start if the slot has already acknowledged changes past the saved position, for
+    example because another consumer used it, since these changes can no longer be
+    streamed from it. If the table is truncated while the program is stopped, the rows
+    it held before the truncation remain in the restored state.
+
+    The slot outlives the program, and PostgreSQL keeps every WAL segment it hasn't
+    acknowledged. Creating, monitoring and eventually dropping the slot is your
+    responsibility, and the connector warns about it at startup: a slot left behind by
+    a stopped program makes WAL accumulate until the server runs out of disk space.
+    Watch it in ``pg_replication_slots`` and drop it once it's no longer needed:
+
+    .. code-block:: sql
+
+        SELECT pg_drop_replication_slot('users_slot');
+
+    A slot can be consumed by only one program at a time, so give each connector a
+    slot of its own.
 
     The examples above use an integer primary key, but other primary key types are
     supported as well.
@@ -582,6 +637,43 @@ def read(
 
     ``table.payload`` remains ``pw.Json``; the selected columns have types
     ``float``, ``bytes`` and ``str``. No ``.as_float()`` conversion is needed.
+
+    **Schema deduction.** The ``schema`` parameter can be omitted, in which case the
+    connector deduces it from the PostgreSQL catalog. The deduction connects to the
+    database when the table is constructed, so the table must already exist:
+
+    >>> table = pw.io.postgres.read(  # doctest: +SKIP
+    ...     postgres_settings=connection_string_parts,
+    ...     table_name="users",
+    ...     mode="static",
+    ... )
+
+    For the ``users`` table above, the deduced schema is equivalent to
+    ``UsersSchema``, provided the ``login`` and ``last_seen_at`` columns are declared
+    ``NOT NULL`` (otherwise they are deduced as ``str | None`` and ``int | None``).
+    The rules are as follows:
+
+    * The types follow the type conversion table of the input connector:
+      ``NUMERIC`` becomes ``float``, ``DATE`` becomes ``pw.DateTimeNaive``, an
+      ``ENUM`` becomes ``str``, a ``DOMAIN`` is deduced from its base type, and an
+      array becomes a ``list`` of optional elements, nested as many times as the
+      array has declared dimensions.
+    * A column of a type the connector cannot read (e.g. ``MONEY``) makes the
+      deduction fail; a column of a type the conversion table doesn't mention (e.g.
+      one coming from an extension) is deduced as ``typing.Any``, with a warning.
+    * The columns of the table's primary key become primary key columns of the
+      schema. A table without a primary key is read with autogenerated row ids, and
+      the connector warns about it; in ``"streaming"`` mode such a table must be
+      read with ``is_append_only=True``.
+    * Every column is read. A column named ``id`` or ``_metadata``, or one whose
+      name is not a valid Python identifier, makes the deduction fail: pass an
+      explicit schema that omits or renames it.
+
+    The deduced schema is logged at the ``INFO`` level as a ready-to-use class
+    definition, so it can be copied into the code and adjusted there. An explicit
+    schema is required when using persistence, since the deduction runs anew at
+    every start and the persisted state must match the schema of the previous run,
+    as well as in multi-process runs.
     """
     _check_entitlements("postgres-wal-reader")
 
@@ -592,9 +684,7 @@ def read(
         mode=mode,
         postgres_settings=postgres_settings,  # use original settings for libpq
         publication_name=publication_name,
-        # Note: an externally-provided replication slot can be added here
-        replication_slot_name=None,
-        snapshot_name=None,
+        replication_slot_name=replication_slot_name,
     )
     data_storage = api.DataStorage(
         storage_type="postgres",
@@ -603,7 +693,13 @@ def read(
         table_name=table_name,
         schema_name=schema_name,
         tls_settings=tls.settings,
+        deduced_schema=schema is None,
     )
+    if schema is None:
+        schema = explore_schema(
+            data_storage,
+            source_description=f"the PostgreSQL table {schema_name}.{table_name}",
+        )
 
     schema, api_schema = read_schema(schema)
     data_format = api.DataFormat(

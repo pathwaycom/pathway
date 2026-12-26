@@ -1333,6 +1333,52 @@ def test_postgres_streaming_inserts_only(tmp_path, postgres):
     assert len(ids) == 10
 
 
+def test_postgres_streaming_update_with_replica_identity_full_keeps_row(
+    tmp_path, postgres
+):
+    # With REPLICA IDENTITY FULL an update carries the old row too, so it is
+    # read as a deletion of the old row and an insertion of the new one under
+    # the same key. They must apply in that order, or the row disappears.
+    class InputSchema(pw.Schema):
+        id: int = pw.column_definition(primary_key=True)
+        value: str
+
+    output_path = tmp_path / "output.jsonl"
+    with postgres.temporary_table(
+        "CREATE TABLE {t} (id BIGINT PRIMARY KEY, value TEXT NOT NULL)"
+    ) as table_name:
+        postgres.execute_sql(f"ALTER TABLE {table_name} REPLICA IDENTITY FULL")
+        postgres.execute_sql(f"INSERT INTO {table_name} VALUES (1, 'a')")
+        with postgres.publication(table_name) as publication_name:
+            table = pw.io.postgres.read(
+                postgres_settings=POSTGRES_SETTINGS,
+                table_name=table_name,
+                schema=InputSchema,
+                mode="streaming",
+                publication_name=publication_name,
+                autocommit_duration_ms=10,
+            )
+            pw.io.jsonlines.write(table, output_path)
+
+            def stream_target():
+                wait_result_with_checker(
+                    FileLinesNumberChecker(output_path, 1), 30, target=None
+                )
+                postgres.execute_sql(
+                    f"UPDATE {table_name} SET value = 'b' WHERE id = 1"
+                )
+
+            stream_thread = threading.Thread(target=stream_target, daemon=True)
+            stream_thread.start()
+            wait_result_with_checker(FileLinesNumberChecker(output_path, 3), 60)
+
+    with open(output_path) as f:
+        rows = sorted(
+            (row["id"], row["value"], row["diff"]) for row in map(json.loads, f)
+        )
+    assert rows == [(1, "a", -1), (1, "a", 1), (1, "b", 1)]
+
+
 def test_postgres_update_by_primary_key(tmp_path, postgres):
     class InputSchema(pw.Schema):
         id: int = pw.column_definition(primary_key=True)

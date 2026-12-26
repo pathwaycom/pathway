@@ -737,6 +737,66 @@ class WireProtocolSupporterContext:
                 logging.warning(f"Warning: Failed to drop publication {pub_name}: {e}")
 
     @contextmanager
+    def replication_slot(self, plugin: str = "pgoutput"):
+        """Create a logical replication slot with a random name and drop it
+        afterwards, terminating its consumer first if there is one still
+        attached: a slot left behind would retain WAL forever."""
+        slot_name = f"pw_test_slot_{uuid.uuid4().hex}"
+        self.execute_sql(
+            f"SELECT pg_create_logical_replication_slot('{slot_name}', '{plugin}')"
+        )
+        try:
+            yield slot_name
+        finally:
+            for _ in range(10):
+                try:
+                    self.execute_sql(
+                        "SELECT pg_terminate_backend(active_pid) "
+                        "FROM pg_replication_slots "
+                        f"WHERE slot_name = '{slot_name}' AND active_pid IS NOT NULL"
+                    )
+                    self.execute_sql(
+                        "SELECT pg_drop_replication_slot(slot_name) "
+                        f"FROM pg_replication_slots WHERE slot_name = '{slot_name}'"
+                    )
+                    break
+                except Exception as e:
+                    logging.warning(
+                        f"Warning: Failed to drop replication slot {slot_name}: {e}"
+                    )
+                    time.sleep(1)
+
+    def replication_slot_confirmed_flush_lsn(self, slot_name: str) -> int | None:
+        """The slot's confirmed position as a number, for comparisons."""
+        with self._lock:
+            self.cursor.execute(
+                "SELECT confirmed_flush_lsn - '0/0'::pg_lsn "
+                "FROM pg_replication_slots WHERE slot_name = %s",
+                (slot_name,),
+            )
+            row = self.cursor.fetchone()
+        return None if row is None or row[0] is None else int(row[0])
+
+    def current_wal_lsn(self) -> int:
+        """The server's current WAL write position as a number."""
+        with self._lock:
+            self.cursor.execute("SELECT pg_current_wal_lsn() - '0/0'::pg_lsn")
+            row = self.cursor.fetchone()
+        return int(row[0])
+
+    def temporary_replication_slot_for(self, table_name: str) -> str | None:
+        """The name of the temporary slot a pipeline created to read the table."""
+        with self._lock:
+            self.cursor.execute(
+                "SELECT slot_name FROM pg_replication_slots "
+                "WHERE temporary AND slot_name LIKE %s",
+                (f"%{table_name.lower()}%",),
+            )
+            rows = self.cursor.fetchall()
+        assert len(rows) <= 1, rows
+        return rows[0][0] if rows else None
+
+    @contextmanager
     def temporary_table(self, ddl_fmt: str | None = None):
         """Yield a randomly-generated table name and drop the table
         unconditionally afterwards. If ``ddl_fmt`` is provided, it is

@@ -57,7 +57,7 @@ pyfilesystem = [
     "setuptools < 82.0.0", # required due to https://github.com/PyFilesystem/pyfilesystem2/issues/577
 ]
 milvus = [
-    "pymilvus >= 2.4.2, < 3",
+    "pymilvus >= 2.6.19, < 3",
     "milvus-lite >= 2.4.2, < 3",
 ]
 sql = [
@@ -65,7 +65,7 @@ sql = [
 ]
 xpack-llm = [
     "openai >= 2.20, < 3.0",
-    "litellm >= 1.100.4, < 2",
+    "litellm >= 1.103.11, < 2",
     "cohere >= 5.1, < 8.0",
     "tiktoken >= 0.5",
     # aiobotocore 3.x declares a ranged botocore window; aioboto3 (stale, pins an
@@ -104,11 +104,11 @@ xpack-llm = [
 ]
 xpack-llm-local = [  # requirements that allow local ML inference
     "sentence_transformers >= 5.6.0",
-    "transformers >= 4.50.2, < 5.0",
+    "transformers >= 4.53.0, < 5.0",
 ]
 xpack-llm-docs = [
-    "docling >= 2.27, < 2.67.0",
-    "docling-core >= 2.55, < 2.58.0",
+    "docling >= 2.159.2, < 3.0.0",
+    "docling-core >= 2.98.0, < 3.0.0",
     "python-docx >= 1.1.2",
     "unstructured[all-docs] ~= 0.18.18",
     "pdf2image",
@@ -123,11 +123,13 @@ xpack-llm-docs = [
     # source there. The parser reports a clear error when paddleocr is absent.
     "paddleocr[doc-parser] >= 3.3.1, < 4.0.0; python_version < '3.14'",
     # `paddlex` pins `opencv-contrib-python == 4.10.0.84` while `unstructured`
-    # and `rapidocr` pull an unconstrained `opencv-python`. Both distributions
+    # and `rapidocr` pull an unconstrained `opencv-python` (or
+    # `opencv-python-headless`). These distributions
     # install the same `cv2/*` files, and OpenCV 5 dropped the G-API Python glue
     # that OpenCV 4 ships, so a mixed 4/5 install makes `import cv2` fail with
     # `module 'cv2' has no attribute 'gapi_wip_gst_GStreamerPipeline'`.
     "opencv-python < 5",
+    "opencv-python-headless < 5",
 ]
 xpack-sharepoint = [
     "Office365-REST-Python-Client >= 2.5.3",

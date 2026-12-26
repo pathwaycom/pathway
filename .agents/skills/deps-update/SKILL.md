@@ -2,8 +2,9 @@
 name: deps-update
 description: >-
   Routine dependency maintenance for Pathway: upgrade the Rust toolchain to the
-  latest stable release, and bump Rust crates and Python packages whose
-  changelogs bring security fixes, bug fixes, or optimizations. Use only when
+  latest stable release, bump Rust crates whose changelogs bring security
+  fixes, bug fixes, or optimizations, and raise Python minimum versions only
+  for security fixes or bugs that Pathway's use of a package hits. Use only when
   the user explicitly asks to update dependencies, upgrade Rust, bump
   libraries, or invokes $deps-update / /deps-update. Do not activate during
   ordinary development work, and not merely to port, install, or edit this
@@ -22,7 +23,8 @@ through all three:
 The guiding principle: **upgrade only when it buys something.** A bump is
 justified by a security fix, a bug fix, or an optimization. "There is a newer
 version" is not a reason. The toolchain is the exception: it always moves to
-the latest stable release.
+the latest stable release. Python packages have a stricter bar, because a
+raised minimum version restricts every user's environment (see Phase 3).
 
 ## Discovery and repository context
 
@@ -126,8 +128,13 @@ CI runs `cargo sort --check --check-format` on every manifest outside
 
 - `cargo outdated --root-deps-only` (and without the flag for transitive
   crates), or the crates.io API when the tool is missing.
-- `cargo audit` and `cargo deny check advisories` for known vulnerabilities —
-  these include **transitive** crates.
+- `cargo audit` for known vulnerabilities — it includes **transitive**
+  crates. An advisory is a reason to bump, not a gate: when no compatible
+  fixed release exists (an upstream crate still pins the vulnerable range),
+  skip it, say why in the report, and go on with the other updates.
+- Do not use `cargo deny`. `deny.toml` is an old on-demand configuration that
+  CI does not run and nobody maintains; its license and advisory findings
+  on `develop` are not this skill's to fix, and they never block an update.
 
 ### Decide per crate
 
@@ -165,7 +172,9 @@ Additional rules:
   `iceberg*`; `aws-*`; `reqwest` and its duplicated alias.
 - The vendored forks under `external/` (timely, differential) are out of
   scope.
-- New transitive crates must pass `cargo deny check licenses`.
+- A new transitive crate needs a license compatible with the project's
+  (permissive, such as MIT, Apache-2.0 or BSD); name it in the report when
+  it is anything else.
 
 ### Audit behavior changes of every version that moves
 
@@ -205,6 +214,13 @@ Therefore, after all bumps are chosen:
    — rather than an intermediate value of ours. Where a unit test cannot
    reach the boundary, add an integration test that exercises the changed
    behavior (e.g. a server that pauses longer than the old wrong value).
+   The test must fail on the new dependency version without your adaptation:
+   run it once with the adaptation reverted and keep the failure in the
+   report. A test that passes both before and after the change catches
+   nothing; do not add it, and do not add tests where Pathway code did not
+   change in behavior: a test that only re-checks the library's own fix, or
+   that only confirms code moved to a renamed API behaves as before, belongs
+   to the library or to the existing suites, not to this change.
 5. If the dependency cannot be adapted to right away, do not take that bump;
    revert it and record why.
 
@@ -218,10 +234,26 @@ Python dependencies in `public/pathway/pyproject.toml`
 loosely, with lower and sometimes upper bounds. Requirements files under
 `examples/` and `integration_tests/` are out of scope.
 
-- **Lower bound (`>=`)**: raise it to the version that contains the
-  justifying fix, using the same security / bug fix / optimization criteria
-  and the same bias as for Rust. Raising the floor is what forces users onto
-  the fixed version, so this is the main lever.
+- **Lower bound (`>=`)**: unlike a Rust crate, which ships inside the
+  compiled engine, a Python floor is visible to every user: it forces their
+  environment onto that version and can conflict with what they pin. Raise
+  it only to the version that contains
+  - a fix for a security advisory, or
+  - a fix for a bug that Pathway's own use of the package hits: name the
+    Pathway code path that calls the affected API and the user scenario in
+    which it goes wrong.
+
+  A bug fix in a part of the package Pathway does not use, a compatibility
+  fix for other packages (e.g. a newer NumPy) or an optimization is not a
+  reason: leave the floor, leave the package's version in the development
+  lock (`pixi.lock`) as it is, and record "checked, does not affect Pathway"
+  in the report. A floor that would admit only versions disjoint from the
+  current range, or that changes behavior users can observe, is a breaking
+  change: see the CHANGELOG step of the report.
+- **Tests for a raised floor**: add a test only where Pathway's code had to
+  change to fit the new version, test Pathway's behavior there, and show
+  that it fails without that change (Phase 2, step 4). Do not add tests that
+  re-check the library's own fix.
 - **Upper bound (`<`)**: move it to admit a new major version only if the
   tests pass with that version installed (unit tests, plus integration tests
   where available — see Phase 4).
@@ -241,19 +273,30 @@ the tests actually run against what you declared.
 
 ## Phase 4 — Verification
 
-Run in this order and fix everything before moving on:
+**When you may push, push first** (`CLAUDE.md`, "Push first, verify in
+parallel"). As soon as step 1 passes, commit and push, so that CI and the
+Jenkins job start on that commit; this holds for every push, including fixes
+after a failure. CI on the pushed head is the fastest way to learn what is
+wrong. In the IoT-Pathway monorepo, steps 2 and 3 are then left to CI and the
+Jenkins job (see below): do not run the suites locally except to debug a
+failure, e.g. to see whether a change makes a failing test pass. Only when
+the user pushes, or in a standalone checkout without that CI, is the whole
+list run locally, because local results are all there is.
+
+The steps, each fixed before it counts as done:
 
 1. The full `CLAUDE.md` check list (`black`, `flake8`, `mypy`, `typos`,
    `cargo fmt`, `cargo clippy --all-targets`), plus
-   `cargo sort --check --check-format` and `cargo deny check`.
+   `cargo sort --check --check-format`.
 2. All Python unit tests:
    `pytest -v --doctest-modules --pyargs pathway`.
 3. **All** integration test suites — not only those of connectors whose
    libraries changed. A dependency bump can break things far from where it
    was made.
-   - **IoT-Pathway**: use the Jenkins-identical flow from
+   - **IoT-Pathway**: the Jenkins job below runs every suite. Run a suite
+     locally only to debug a failure, with the Jenkins-identical flow from
      `.jenkins/integration_tests/readme.md`
-     (`integration-tests.sh build_docker_image`, then every suite from the
+     (`integration-tests.sh build_docker_image`, then the suite from the
      `TESTS` map, with `-n 24` for the slow ones). Use an isolated Compose
      project name and never tear down another checkout's containers. The
      `bug-fix` skill describes this flow in detail.
@@ -268,20 +311,27 @@ Run in this order and fix everything before moving on:
 ### The real Jenkins job (IoT-Pathway only)
 
 Passing locally is not the end: the change must also pass the
-`Pathway-IntegrationTest` job in Jenkins. That job runs on a pushed branch,
-while `CLAUDE.md` forbids committing on your own. So once local verification
-is green, **ask the user** how to proceed:
+`Pathway-IntegrationTest` job in Jenkins. That job runs on a pushed branch.
+When the invocation itself already authorizes commits, pushes and Jenkins
+runs — a scheduled run whose instructions grant this — follow those
+instructions and do not ask. Otherwise, as soon as the quick checks pass,
+**ask the user** how to proceed:
 
-- **The user commits and pushes** — print a suggested branch name and commit
-  message, and the exact steps to trigger the Jenkins job for that branch, and
-  stop.
+- **The user commits and pushes** — finish the local verification first,
+  then print a suggested branch name and commit message, and the exact steps
+  to trigger the Jenkins job for that branch, and stop.
 - **You commit and push** — only with that explicit answer. Create a feature
   branch (never commit to `develop` or any protected branch), commit, push
   (never force-push), trigger the Jenkins job for all suites, wait for it, and
   fix and re-run on failures as described below. Do not open or merge a PR
   unless asked.
 
-Do not choose for the user; this decision is theirs every run.
+Do not choose for the user; unless the invocation authorizes it, this
+decision is theirs every run.
+
+Name the branch `deps-update/YYYY-MM-DD/<description>`: the date of the run
+in Europe/Paris and a short lowercase kebab-case summary of the main change,
+e.g. `deps-update/2026-12-23/rust-1-93-tokio-openssl`.
 
 #### Acceptance rule and re-runs
 
@@ -290,22 +340,22 @@ passed in a single Jenkins run on the commit that is being merged. A green
 subset is never enough, because a bump can break a suite far from the code it
 touched.
 
-After a failure, fix or revert, push, and re-run:
+**Act on the first failure, not at the end of the run.** The suites of a run
+finish at different times: Wordcount takes about an hour and RAG about 35
+minutes, the others 15 minutes or less. Follow the run suite by suite, and
+once one has failed, the run can no longer be accepted: start on its log at
+once. If Wordcount or RAG is still running, stop the run rather than waiting
+for results that cannot change the verdict; if only the short suites are
+left, let them finish, as their results also inform the fix. Stop only a run
+you started on your own branch.
 
-- **Did the fix change dependencies?** Any change to `Cargo.toml`,
-  `Cargo.lock`, `pyproject.toml`, `pixi.toml` / `pixi.lock` or the toolchain,
-  a revert of a bump included, and any code change made to adapt to an API,
-  needs a new **full** run, even if only one suite failed before. A trivial
-  change unrelated to dependencies, such as a comment, a doc, a CHANGELOG
-  line or this skill, does not need a re-run: the last full green run still
-  stands.
-- **The failed suites include neither of the long ones (`WORDCOUNT`, `RAG`):**
-  first re-run only the failed suites. It is fast and shows whether the fix
-  works. Only when that subset is green, trigger the full run, which is the
-  one that counts.
-- **`WORDCOUNT` or `RAG` must be re-run:** skip the subset step and trigger
-  the full run at once. The long suite sets the wall-clock time anyway, so
-  splitting gains nothing.
+After a failure, fix or revert, push, and re-run. Any change to
+`Cargo.toml`, `Cargo.lock`, `pyproject.toml`, `pixi.toml` / `pixi.lock` or
+the toolchain, a revert of a bump included, and any code change made to
+adapt to an API, needs a new **full** run, followed suite by suite as above.
+A trivial change unrelated to dependencies, such as a comment, a doc, a
+CHANGELOG line or this skill, does not need a re-run: the last full green run
+still stands.
 
 Report the full run that accepted the change (a link to the build and its
 result) and every earlier run with its failures.
@@ -313,7 +363,9 @@ result) and every earlier run with its failures.
 ## Phase 5 — Report
 
 Print the report directly in the conversation for the user who invoked the
-skill — not to a file and not as an artifact. Structure:
+skill — not to a file and not as an artifact — unless the invocation names
+another destination (a scheduled run puts it into the PR description and its
+own end-of-run message). Structure:
 
 1. **Rust toolchain**: old → new, every file changed, places found but
    intentionally left unchanged, lint fixes made (briefly, by kind).
@@ -328,8 +380,15 @@ skill — not to a file and not as an artifact. Structure:
    their results; which suites were **not** verified and why; Jenkins status.
 6. **CHANGELOG**: per `CLAUDE.md`, the CHANGELOG is for Python users only.
    Add an entry only for user-visible effects — e.g. a raised lower bound of a
-   Python dependency because of a security or bug fix. Engine-only crate and
-   toolchain updates never go into the CHANGELOG.
+   Python dependency because of a security fix, or a crate update that
+   changes what a connector accepts or returns. Crate and toolchain updates
+   without such an effect never go into the CHANGELOG. Start an entry with
+   `**BREAKING**:`, as earlier releases in the CHANGELOG do, when existing
+   user code, data or environments can stop working or produce different
+   results: an input that used to be accepted now fails, output for the same
+   input changes, or a raised floor excludes every version users could
+   install before. Say what changed, what it was before, and what the user
+   should do.
 
 ## What not to do
 
@@ -341,4 +400,4 @@ skill — not to a file and not as an artifact. Structure:
   experimental projects, `third_party/`, vendored forks, example
   requirements).
 - Do not commit, push, or trigger Jenkins without the user's answer from
-  Phase 4.
+  Phase 4, unless the invocation itself authorizes it.

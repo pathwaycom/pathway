@@ -327,6 +327,8 @@ pub(super) fn explore(
         fields.push(ExploredField {
             name: field.name.clone(),
             type_: info.type_,
+            // Avro records have no notion of a primary key.
+            primary_key: false,
             default,
             doc: field.doc.clone(),
             json_schema: if info.structured {

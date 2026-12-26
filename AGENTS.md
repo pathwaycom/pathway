@@ -177,6 +177,11 @@ You never merge it: merging is the developer's decision.
   locally or in CI. Re-run only the suites the change can affect, and when
   several suites need a re-run on the same revision, start them together in
   one run.
+- **A failed suite fails the run.** Follow a long integration run suite by
+  suite. Once one suite has failed, the run cannot be green: start on that
+  failure at once. If long suites are still running, stop a run you started
+  on your branch instead of waiting for it; let it finish only when what is
+  left is short and its results help the fix.
 - **Green means green on the current head.** A result for an older commit, a
   pending, skipped or cancelled check, or a run you did not find is not a
   pass. When you report results, name the revision they were obtained on.
@@ -527,9 +532,10 @@ development.
 
 Use when the user asks to update dependencies, upgrade Rust, or bump
 libraries. It moves the Rust toolchain to the latest stable release (every
-place the version is pinned, plus the new clippy and rustfmt fixes) and bumps
-Rust crates and Python packages only when their changelogs bring security
-fixes, bug fixes, or optimizations. It runs all checks, unit tests, and
+place the version is pinned, plus the new clippy and rustfmt fixes), bumps
+Rust crates only when their changelogs bring security fixes, bug fixes, or
+optimizations, and raises Python minimum versions only for security fixes or
+bugs that Pathway's use of a package hits. It runs all checks, unit tests, and
 integration suites, and ends with a per-dependency report.
 
 Not for: adding a new dependency as part of a feature, or bumping one library

@@ -127,7 +127,7 @@ impl ChromaWriter {
             for (key, value) in headers {
                 let name = HeaderName::from_bytes(key.as_bytes())
                     .map_err(|e| ChromaError::InvalidHeader(key.clone(), e.to_string()))?;
-                let value = HeaderValue::from_str(&value)
+                let value = HeaderValue::from_bytes(value.as_bytes())
                     .map_err(|e| ChromaError::InvalidHeader(key.clone(), e.to_string()))?;
                 header_map.insert(name, value);
             }

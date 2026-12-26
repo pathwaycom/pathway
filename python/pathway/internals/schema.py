@@ -261,6 +261,7 @@ def _create_column_definitions(
             example=column.example,
             source_component=column.source_component,
             json_schema=json_schema or column.json_schema,
+            format=column.format,
         )
 
     if fields:
@@ -727,6 +728,16 @@ class ColumnSchema:
     example: Any = None  # used in OpenAPI schema autogeneration
     source_component: str = PAYLOAD_SOURCE_COMPONENT
     json_schema: dict | None = dataclasses.field(default=None, hash=False)
+    format: str | None = None
+
+    def __post_init__(self):
+        if self.format is not None:
+            try:
+                api.ValueField(self.name, self.dtype.to_engine()).set_format(
+                    self.format
+                )
+            except ValueError as error:
+                raise ValueError(f"column `{self.name}`: {error}") from None
 
     def has_default_value(self) -> bool:
         return not isinstance(self.default_value, _Undefined)
@@ -742,6 +753,7 @@ class ColumnSchema:
             example=self.example,
             source_component=self.source_component,
             json_schema=self.json_schema,
+            format=self.format,
         )
 
     def to_json_serializable_dict(self) -> dict:
@@ -768,6 +780,8 @@ class ColumnSchema:
             result["_serialized_example"] = example_base64
         if self.json_schema is not None:
             result["_json_schema"] = self.json_schema
+        if self.format is not None:
+            result["format"] = self.format
         return result
 
     @property
@@ -795,6 +809,7 @@ class ColumnDefinition:
     example: Any = None  # used in OpenAPI schema autogeneration
     source_component: str = PAYLOAD_SOURCE_COMPONENT
     json_schema: dict | None = None
+    format: str | None = None
 
     def __post_init__(self):
         assert self.dtype is None or isinstance(self.dtype, dt.DType)
@@ -818,6 +833,7 @@ def column_definition(
     description: str | None = None,
     example: Any = None,
     source_component: Literal["key", "payload"] = "payload",
+    format: str | None = None,
     _serialized_default_value: Any | None = None,
     _serialized_example: Any | None = None,
     _json_schema: dict | None = None,
@@ -842,6 +858,23 @@ def column_definition(
         source_component: the part of the input message from which the value should be
             parsed when JSON format is used. In Kafka, this can be used to specify that
             certain fields must be parsed from the message key.
+        format: the format of date-time strings in a ``pw.DateTimeNaive`` or
+            ``pw.DateTimeUtc`` column, used by connectors that read CSV or JSON data;
+            the Python connector accepts strings in this format in addition to
+            ``datetime`` values. Other connectors, such as those to databases or
+            Delta Lake, reject a schema with a format. It is written with the directives of Python's
+            ``datetime.strptime``; a value that the connector accepts is read as the
+            same date and time as ``datetime.strptime`` reads it. The supported
+            directives are ``%a``, ``%A``, ``%b``, ``%B``, ``%d``, ``%f``, ``%G``,
+            ``%H``, ``%I``, ``%j``, ``%m``, ``%M``, ``%p``, ``%S``, ``%u``, ``%U``,
+            ``%V``, ``%w``, ``%W``, ``%y``, ``%Y``, ``%z`` and ``%%``. Names of months
+            and days of the week are English and case-insensitive. A
+            ``pw.DateTimeUtc`` column needs a format with ``%z``, and a
+            ``pw.DateTimeNaive`` column one without it. A format that gives a part of
+            the date or time more than once (e.g. both ``%Y`` and ``%y``), or ``%d``
+            without a year, is rejected. If not set, strings such as
+            ``2024-02-29T13:07:03.25`` (followed by a UTC offset such as ``+05:30``
+            for ``pw.DateTimeUtc``) are accepted.
 
     Returns:
         Column definition.
@@ -884,6 +917,7 @@ id_type=pathway.engine.Pointer[int]>
         example=example,
         source_component=source_component,
         json_schema=json_schema or _json_schema,
+        format=format,
     )
 
 
