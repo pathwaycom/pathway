@@ -22,7 +22,7 @@ apache-avro = "0.23.0"
 arc-swap = "1.9.5"
 arcstr = { version = "1.2.0", default-features = false, features = ["serde", "std"] }
 async-nats = "0.53.0"
-async-trait = "0.1.89"
+async-trait = "0.1.95"
 aws-config = "1.15.0"
 aws-credential-types = "1.4.0"
 aws-sdk-dynamodb = { version = "1.145.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
