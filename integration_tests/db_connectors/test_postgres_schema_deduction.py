@@ -235,10 +235,11 @@ def test_psql_schema_deduction_table_without_primary_key(postgres, tmp_path, cap
             postgres_settings=POSTGRES_SETTINGS, table_name=table_name, mode="static"
         )
         assert table.schema.primary_key_columns() is None
-        assert "has no primary key" in caplog.text
         output_path = tmp_path / "out.jsonl"
         pw.io.jsonlines.write(table, output_path)
         run()
+        # Rust log records are delivered asynchronously; run() flushes them.
+        assert "has no primary key" in caplog.text
     assert sorted(r["value"] for r in read_rows(output_path)) == ["a", "a", "b"]
 
 
