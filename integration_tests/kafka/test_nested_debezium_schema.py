@@ -1,12 +1,42 @@
 # Copyright © 2026 Pathway
 
 import json
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
 import pathway as pw
-from pathway.tests.utils import FileLinesNumberChecker, wait_result_with_checker
+from pathway.tests.utils import wait_result_with_checker
+
+
+def _has_expected_balance(output: Path) -> bool:
+    if not output.exists():
+        return False
+    try:
+        rows = [json.loads(line) for line in output.read_text().splitlines()]
+    except json.JSONDecodeError:
+        # The writer may be appending a line while the checker reads the file.
+        return False
+    balance: dict[tuple[int, float, str, str], int] = {}
+    for row in rows:
+        value = (row["key"], row["price"], row["content"], row["currency"])
+        balance[value] = balance.get(value, 0) + row["diff"]
+    return {key: diff for key, diff in balance.items() if diff} == {
+        (2, 3.5, "AQI=", "USD"): 1
+    }
+
+
+def test_nested_debezium_balance_accepts_multiple_change_batches(tmp_path):
+    output = tmp_path / "output.jsonl"
+    assert not _has_expected_balance(output)
+    rows = [
+        {"key": 1, "price": 1.5, "content": "AQI=", "currency": "USD", "diff": 1},
+        {"key": 1, "price": 1.5, "content": "AQI=", "currency": "USD", "diff": -1},
+        {"key": 2, "price": 3.5, "content": "AQI=", "currency": "USD", "diff": 1},
+    ]
+    output.write_text("\n".join(map(json.dumps, rows)) + "\n")
+    assert _has_expected_balance(output)
 
 
 @pytest.mark.parametrize("mongodb", [False, True])
@@ -66,16 +96,8 @@ def test_nested_debezium_changes(kafka_context, tmp_path, mongodb, json_text):
         output,
     )
 
-    def complete():
-        if not FileLinesNumberChecker(output, 1)():
-            return False
-        rows = [json.loads(line) for line in output.read_text().splitlines()]
-        balance: dict[tuple[int, float, str, str], int] = {}
-        for row in rows:
-            value = (row["key"], row["price"], row["content"], row["currency"])
-            balance[value] = balance.get(value, 0) + row["diff"]
-        return {key: diff for key, diff in balance.items() if diff} == {
-            (2, 3.5, "AQI=", "USD"): 1
-        }
-
-    wait_result_with_checker(complete, 60, kwargs={"terminate_on_error": False})
+    wait_result_with_checker(
+        lambda: _has_expected_balance(output),
+        60,
+        kwargs={"terminate_on_error": False},
+    )
