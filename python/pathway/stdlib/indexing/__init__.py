@@ -7,7 +7,7 @@ from __future__ import annotations
 from pathway.engine import BruteForceKnnMetricKind, USearchMetricKind
 
 from .bm25 import TantivyBM25, TantivyBM25Factory
-from .data_index import DataIndex
+from .data_index import DataIndex, InnerIndex
 from .full_text_document_index import default_full_text_document_index
 from .hybrid_index import HybridIndex, HybridIndexFactory
 from .nearest_neighbors import (
