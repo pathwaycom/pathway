@@ -2996,3 +2996,36 @@ def test_mssql_write_column_name_is_reserved_word(mssql):
     check_write_quotes_reserved_word_column_name(
         write=_mssql_write, db_context=mssql, quote_ident=_mssql_quote_ident
     )
+
+
+def test_mssql_read_datetimeoffset_converts_to_utc(mssql, tmp_path):
+    """A ``DATETIMEOFFSET`` value is read as the instant it denotes, whatever
+    its offset: ``03:04:05 +01:00`` is ``02:04:05`` UTC."""
+    table_name = mssql.random_table_name()
+    mssql.execute_sql(
+        f"CREATE TABLE {table_name} (id INT PRIMARY KEY, moment DATETIMEOFFSET)"
+    )
+    mssql.execute_sql(
+        f"INSERT INTO {table_name} VALUES "
+        "(1, '2026-01-02 03:04:05 +01:00'), "
+        "(2, '2026-01-02 03:04:05 +00:00'), "
+        "(3, '2026-01-02 03:04:05 -05:30')"
+    )
+
+    class InputSchema(pw.Schema):
+        id: int = pw.column_definition(primary_key=True)
+        moment: pw.DateTimeUtc
+
+    table = pw.io.mssql.read(
+        MSSQL_CONNECTION_STRING, table_name, schema=InputSchema, mode="static"
+    )
+    output_path = tmp_path / "out.jsonl"
+    pw.io.jsonlines.write(table, output_path)
+    pw.run(monitoring_level=pw.MonitoringLevel.NONE)
+
+    moments = {row["id"]: row["moment"] for row in read_jsonlines(output_path)}
+    assert moments == {
+        1: "2026-01-02T02:04:05.000000000+0000",
+        2: "2026-01-02T03:04:05.000000000+0000",
+        3: "2026-01-02T08:34:05.000000000+0000",
+    }

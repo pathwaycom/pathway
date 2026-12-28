@@ -10,6 +10,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `pw.io.postgres.read` accepts `replication_slot_name`: in `"streaming"` mode, it streams the changes from a logical replication slot you create and manage, instead of a temporary slot of its own. With such a slot the connector supports persistence: a restarted pipeline continues from the persisted position in the write-ahead log instead of reading the whole table again.
 - `pw.io.postgres.read` can deduce the schema of the table: when `schema` is omitted, the columns, their types and nullability, and the primary key are read from the PostgreSQL catalog when the table is constructed. The types follow the type conversion table of the connector, and the deduced schema is logged as a class definition that can be pasted into the code. Persistence and multi-process runs still require an explicit schema.
 - `pw.io.mysql.read` can deduce the schema of the table in the same way: when `schema` is omitted, the columns, their types and nullability, and the primary key are read from `information_schema`. A column of a type the connector cannot read makes the deduction fail.
+- `pw.io.mssql.read` can deduce the schema of the table: when `schema` is omitted, the columns, their types and nullability, and the primary key are read from the SQL Server catalog. A column of a type the connector cannot read, or a table without a primary key, makes the deduction fail.
+- `pw.io.iceberg.read` can deduce the schema of the table: when `schema` is omitted, a table written by `pw.io.iceberg.write` is read back with the schema it was written with, and the columns of any other table are deduced from their Iceberg types, with the identifier fields as the primary key. `pw.io.iceberg.write` stores the schema of the table it creates in the table properties for this purpose.
+- `pw.io.sqlite.read` can deduce the schema of the table: when `schema` is omitted, the column types follow SQLite's type affinity rules for the declared types, columns without `NOT NULL` become optional, and the columns of the primary key are marked as primary keys.
+- `pw.io.elasticsearch.read` can deduce the schema of the index: when `schema` is omitted, every top-level field of the index mapping becomes a column of the matching type; since a document may omit any field, all columns except `timestamp_column` and `id_column` are optional and default to `None`.
 
 ### Changed
 - TLS connections may negotiate a different key exchange group because the bundled TLS library has updated its default preferences.
@@ -23,6 +27,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `pw.io.fs.read` and the other filesystem readers (`pw.io.csv.read`, `pw.io.jsonlines.read`, `pw.io.plaintext.read`) in streaming mode no longer miss changes to a file that is replaced with `mv`/`rename`, or rewritten within the same second, while keeping its size and modification time. As a result, a newly written file may appear up to about a second later, and a file that keeps changing is reread at least every five seconds.
 
 ### Fixed
+- `pw.io.mssql.read` reads a `DATETIMEOFFSET` value with a non-zero offset as the instant it denotes. Previously the offset was applied twice, so `03:04:05 +01:00` was read as `01:04:05` UTC instead of `02:04:05` UTC.
 - CSV inputs accept timestamps ending in `Z` or `z` for columns declared as `DateTimeUtc`.
 - `pw.io.postgres.read` in `"streaming"` mode no longer keeps PostgreSQL from recycling the write-ahead log while the table is idle and other tables of the database are written.
 - `pw.io.postgres.read` in `"streaming"` mode keeps the row when an `UPDATE` of a table with `REPLICA IDENTITY FULL` leaves its primary key unchanged.

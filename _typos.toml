@@ -32,6 +32,9 @@ mosquitto = "mosquitto"
 # Diagram service referenced in documentation.
 canva = "canva"
 
+# A substring of the SQLite type affinity rules (FLOAT, DOUBLE).
+DOUB = "DOUB"
+
 [files]
 extend-exclude = [
   # Vendored code and third-party license texts.

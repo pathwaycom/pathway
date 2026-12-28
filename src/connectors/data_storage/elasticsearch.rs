@@ -10,8 +10,10 @@ use crate::connectors::data_storage::polling::{
     LiveState, PolledRow, PollingDataSource, PollingReader,
 };
 use crate::connectors::data_storage::{ConnectorMode, ReadError, StorageType};
+use crate::connectors::exploration::ExploredField;
 use crate::connectors::offset::OffsetKey;
 use crate::connectors::{WriteError, Writer};
+use crate::engine::{Type, Value};
 use crate::retry::{execute_with_retries_async, RetryConfig};
 
 use elasticsearch::indices::IndicesGetMappingParts;
@@ -50,6 +52,17 @@ pub enum ElasticSearchError {
         failed_count: usize,
         retries: usize,
         reasons: String,
+    },
+
+    #[error(
+        "the field {field:?} is mapped as {first:?} in one of the indices matched by \
+         {index_name:?} and as {second:?} in another; pass an explicit schema"
+    )]
+    ConflictingFieldMappings {
+        index_name: String,
+        field: String,
+        first: String,
+        second: String,
     },
 }
 
@@ -117,6 +130,101 @@ fn resolve_field_mapping<'a>(properties: &'a JsonValue, field: &str) -> Option<&
         }
     }
     leaf
+}
+
+/// The Pathway type the reader produces for a top-level field of an index
+/// mapping, given the field's mapping node. The reader parses `_source`
+/// documents as JSON, so the type must accept the JSON form of the field's
+/// values. `None` for a field that is not a part of `_source` (an `alias`).
+fn deduced_field_type(mapping: &JsonValue) -> Option<Type> {
+    // A field with sub-fields and no type of its own is an `object`.
+    let field_type = mapping
+        .get("type")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("object");
+    let type_ = match field_type {
+        "alias" => return None,
+        "keyword" | "constant_keyword" | "wildcard" | "text" | "match_only_text"
+        | "search_as_you_type" | "ip" | "version" => Type::String,
+        "long" | "integer" | "short" | "byte" | "unsigned_long" => Type::Int,
+        "double" | "float" | "half_float" | "scaled_float" => Type::Float,
+        "boolean" => Type::Bool,
+        "binary" => Type::Bytes,
+        // A date may be indexed from a string in any of the mapping's
+        // formats, or from a number of milliseconds since the epoch, so its
+        // values are read as they are in the document.
+        "date" | "date_nanos" => Type::Any,
+        "dense_vector" => Type::List(Type::Float.into()),
+        // Objects, nested documents, geo shapes, ranges and the like are
+        // read as their JSON values.
+        _ => Type::Json,
+    };
+    Some(type_)
+}
+
+/// Deduces the columns of an index from its mapping: the Elasticsearch half
+/// of `schema=None` in `pw.io.elasticsearch.read`. Every top-level field of
+/// the mapping becomes a column. A document may omit any field, so every
+/// column except the two polling ones (`timestamp_field` and `id_field`) is
+/// optional and defaults to `None`. When `index_name` matches several
+/// indices, their fields are merged, and a field mapped differently in two
+/// of them fails the deduction.
+pub fn explore_schema(
+    client: &Elasticsearch,
+    index_name: &str,
+    timestamp_field: &str,
+    id_field: &str,
+) -> Result<Vec<ExploredField>, ReadError> {
+    let runtime = create_async_tokio_runtime()?;
+    let mappings: JsonValue = runtime.block_on(async {
+        let response = client
+            .indices()
+            .get_mapping(IndicesGetMappingParts::Index(&[index_name]))
+            .send()
+            .await?
+            .error_for_status_code()?;
+        Ok::<_, ElasticSearchError>(response.json().await?)
+    })?;
+    let indices = mappings.as_object().ok_or_else(|| {
+        ElasticSearchError::MalformedResponse(format!("unexpected mapping response: {mappings}"))
+    })?;
+    let mut field_mappings: Vec<(String, JsonValue)> = Vec::new();
+    for body in indices.values() {
+        let Some(properties) = body["mappings"]["properties"].as_object() else {
+            continue;
+        };
+        for (name, mapping) in properties {
+            match field_mappings.iter().find(|(known, _)| known == name) {
+                Some((_, known_mapping)) if known_mapping != mapping => {
+                    return Err(ElasticSearchError::ConflictingFieldMappings {
+                        index_name: index_name.to_string(),
+                        field: name.clone(),
+                        first: known_mapping.to_string(),
+                        second: mapping.to_string(),
+                    }
+                    .into());
+                }
+                Some(_) => {}
+                None => field_mappings.push((name.clone(), mapping.clone())),
+            }
+        }
+    }
+    Ok(field_mappings
+        .into_iter()
+        .filter_map(|(name, mapping)| {
+            let type_ = deduced_field_type(&mapping)?;
+            let is_polling_field = name == timestamp_field || name == id_field;
+            let mut field = if is_polling_field || type_ == Type::Any {
+                ExploredField::new(name, type_)
+            } else {
+                ExploredField::new(name, Type::Optional(type_.into()))
+            };
+            if !is_polling_field {
+                field.default = Some(Value::None);
+            }
+            Some(field)
+        })
+        .collect())
 }
 
 /// A [`PollingDataSource`] backed by the Elasticsearch

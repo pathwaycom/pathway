@@ -16,6 +16,7 @@ from pathway.internals.trace import trace_user_frame
 from pathway.io._utils import (
     DurationLike,
     as_duration_seconds,
+    explore_schema,
     internal_connector_mode,
     read_schema,
 )
@@ -192,7 +193,7 @@ def read(
     host: str,
     auth: ElasticSearchAuth,
     index_name: str,
-    schema: type[Schema],
+    schema: type[Schema] | None = None,
     *,
     timestamp_column: str,
     id_column: str,
@@ -258,7 +259,21 @@ def read(
         schema: Schema of the resulting table. Column names must match the field names in
             the Elasticsearch documents. Both ``timestamp_column`` and ``id_column`` must
             be present. Do not declare a primary key in the schema — the connector keys
-            the table by ``id_column``.
+            the table by ``id_column``. If omitted, the schema is deduced from the
+            index mapping when the table is constructed: every top-level field becomes
+            a column. ``keyword``, ``text``, ``ip`` and other string fields become
+            ``str``; integer fields become ``int``; floating-point fields become
+            ``float``; ``boolean`` becomes ``bool``; ``binary`` becomes ``bytes``;
+            ``dense_vector`` becomes ``list[float]``; ``date`` fields keep the value
+            stored in the document (a string or a number) and are deduced as
+            ``typing.Any``; objects, nested documents and the remaining field types
+            become ``pw.Json``. Since a document may omit any field, every column
+            except ``timestamp_column`` and ``id_column`` is optional and defaults to
+            ``None``. A field holding an array of values requires an explicit
+            schema that declares it as a ``list``. When ``index_name`` matches
+            several indices, a field mapped differently in two of them makes the
+            deduction fail. The deduced schema is logged, so it can be copied into
+            the code. Persistence and multi-process runs require an explicit schema.
         timestamp_column: Name of the numeric column recording when each row was written
             or last updated. Used to order and watermark the polled rows.
         id_column: Name of the unique, sortable identifier column. Used to deduplicate the
@@ -345,21 +360,6 @@ def read(
 
     _check_entitlements("elasticsearch")
 
-    column_names = schema.column_names()
-    if timestamp_column not in column_names:
-        raise ValueError(
-            f"timestamp_column {timestamp_column!r} is not present in the schema"
-        )
-    if id_column not in column_names:
-        raise ValueError(f"id_column {id_column!r} is not present in the schema")
-    if schema.primary_key_columns():
-        raise ValueError(
-            "Defining a primary key in the schema is not supported for "
-            "pw.io.elasticsearch.read. The connector keys the resulting table by "
-            "id_column. If you need to reindex the table by a different column, use "
-            "pw.Table.with_id_from() after reading."
-        )
-
     max_transaction_duration_ms = round(
         as_duration_seconds(max_transaction_duration, "max_transaction_duration") * 1000
     )
@@ -382,7 +382,28 @@ def read(
             read_batch_size=read_batch_size,
             poll_interval_ms=poll_interval_ms,
         ),
+        deduced_schema=schema is None,
     )
+    if schema is None:
+        schema = explore_schema(
+            data_storage,
+            source_description=f"the Elasticsearch index {index_name!r}",
+        )
+
+    column_names = schema.column_names()
+    if timestamp_column not in column_names:
+        raise ValueError(
+            f"timestamp_column {timestamp_column!r} is not present in the schema"
+        )
+    if id_column not in column_names:
+        raise ValueError(f"id_column {id_column!r} is not present in the schema")
+    if schema.primary_key_columns():
+        raise ValueError(
+            "Defining a primary key in the schema is not supported for "
+            "pw.io.elasticsearch.read. The connector keys the resulting table by "
+            "id_column. If you need to reindex the table by a different column, use "
+            "pw.Table.with_id_from() after reading."
+        )
 
     schema, api_schema = read_schema(schema)
     # The connector keys the table by id_column regardless of the schema's primary

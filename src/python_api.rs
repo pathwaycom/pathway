@@ -9864,6 +9864,62 @@ fn schema_from_explored_fields(
     Ok(schema.unbind())
 }
 
+impl DataStorage {
+    fn mssql_config(&self) -> PyResult<tiberius::Config> {
+        mssql::config_from_connection_string(self.connection_string()?)
+            .map_err(|e| PyValueError::new_err(format!("Invalid MSSQL connection string: {e}")))
+    }
+
+    /// What the Iceberg schema deduction needs: a runtime, the catalog
+    /// client, and the namespace of the table.
+    fn iceberg_exploration_context(
+        &self,
+    ) -> PyResult<(TokioRuntime, Box<dyn IcebergCatalog>, Vec<String>)> {
+        let namespace = self
+            .namespace
+            .clone()
+            .ok_or_else(|| PyValueError::new_err("Namespace must be specified"))?;
+        let runtime = create_async_tokio_runtime()
+            .map_err(|e| PyRuntimeError::new_err(format!("Failed to create async runtime: {e}")))?;
+        let catalog = self.create_iceberg_catalog(&runtime)?;
+        Ok((runtime, catalog, namespace))
+    }
+
+    /// What the Elasticsearch schema deduction needs: the client, the index
+    /// name, and the names of the timestamp and id polling fields.
+    fn elasticsearch_exploration_context(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<(Elasticsearch, String, String, String)> {
+        let params_py: &Py<_> = self
+            .elasticsearch_params
+            .as_ref()
+            .ok_or_else(|| {
+                PyValueError::new_err(
+                    "For elasticsearch input, elasticsearch_params section must be specified",
+                )
+            })?
+            .borrow();
+        let params = params_py.get();
+        let reader_params_py: &Py<_> = self
+            .elasticsearch_reader_params
+            .as_ref()
+            .ok_or_else(|| {
+                PyValueError::new_err(
+                    "For elasticsearch input, elasticsearch_reader_params section must be specified",
+                )
+            })?
+            .borrow();
+        let reader_params = reader_params_py.get();
+        Ok((
+            params.client(py)?,
+            params.index_name.clone(),
+            reader_params.timestamp_field.clone(),
+            reader_params.id_field.clone(),
+        ))
+    }
+}
+
 /// The generic entry point of schema deduction: dispatches to the
 /// `explore_schema` routine of the storage the `DataStorage` describes,
 /// which maps the source's own types to the engine ones, and returns the
@@ -9933,6 +9989,45 @@ fn explore_schema(
                 crate::connectors::data_storage::data_lake::delta::explore_schema(
                     path,
                     &storage_options,
+                )
+            })
+            .map_err(|e| deduction_error(&e))?
+        }
+        "mssql" => {
+            let config = data_storage.mssql_config()?;
+            let schema_name = data_storage.schema_name()?;
+            let table_name = data_storage.table_name()?;
+            py.detach(|| mssql::explore_schema(&config, schema_name, table_name))
+                .map_err(|e| deduction_error(&e))?
+        }
+        "iceberg" => {
+            let (runtime, catalog, namespace) = data_storage.iceberg_exploration_context()?;
+            let table_name = data_storage.table_name()?;
+            py.detach(|| {
+                crate::connectors::data_storage::data_lake::iceberg::explore_schema(
+                    &runtime,
+                    catalog.as_ref(),
+                    &namespace,
+                    table_name,
+                )
+            })
+            .map_err(|e| deduction_error(&e))?
+        }
+        "sqlite" => {
+            let path = data_storage.path()?;
+            let table_name = data_storage.table_name()?;
+            py.detach(|| crate::connectors::data_storage::sqlite::explore_schema(path, table_name))
+                .map_err(|e| deduction_error(&e))?
+        }
+        "elasticsearch" => {
+            let (client, index_name, timestamp_field, id_field) =
+                data_storage.elasticsearch_exploration_context(py)?;
+            py.detach(|| {
+                crate::connectors::data_storage::elasticsearch::explore_schema(
+                    &client,
+                    &index_name,
+                    &timestamp_field,
+                    &id_field,
                 )
             })
             .map_err(|e| deduction_error(&e))?

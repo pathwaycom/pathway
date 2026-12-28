@@ -1,6 +1,6 @@
 // Copyright © 2026 Pathway
 
-use log::error;
+use log::{error, warn};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::take;
@@ -15,6 +15,7 @@ use crate::connectors::data_storage::{
     CommitPossibility, ConversionError, SqlQueryTemplate, StopSignal, TableContext,
     TableWriterInitMode, ValuesMap, WriteError, Writer,
 };
+use crate::connectors::exploration::ExploredField;
 use crate::connectors::metadata::SQLiteMetadata;
 use crate::connectors::offset::EMPTY_OFFSET;
 use crate::connectors::{
@@ -54,6 +55,8 @@ const WRITER_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// `SELECT` and not stored on disk. `SQLite` rejects `INSERT` /
 /// `UPDATE` that names it.
 const TABLE_XINFO_HIDDEN_GENERATED_VIRTUAL: i64 = 2;
+/// A virtual-table column declared `HIDDEN`, which `SELECT *` omits.
+const TABLE_XINFO_HIDDEN_VIRTUAL_TABLE: i64 = 1;
 /// A `GENERATED ALWAYS AS (...) STORED` column — computed once at
 /// insert time and stored on disk. `SQLite` rejects `INSERT` /
 /// `UPDATE` that names it.
@@ -151,6 +154,13 @@ pub enum SqliteError {
         table_name: String,
         columns: Vec<String>,
     },
+
+    /// Schema deduction found no table or view with the given name.
+    #[error(
+        "SQLite table or view {0:?} does not exist in the database, so its schema \
+         cannot be deduced"
+    )]
+    DeductionTableNotFound(String),
 
     /// Writer with `init_mode="default"` was pointed at a table that
     /// doesn't exist. Switching the init mode to `"create_if_not_exists"`
@@ -532,6 +542,103 @@ fn sqlite_table_columns(
         }
     }
     Ok(ColumnsLookup { regular, generated })
+}
+
+/// The Pathway type deduced for a `SQLite` column from its declared type.
+/// `SQLite` does not enforce the declared types, so the deduction follows
+/// its type affinity rules (<https://www.sqlite.org/datatype3.html>), with
+/// the conventional names of the types that `SQLite` has no storage class
+/// for (`BOOLEAN`, `DATETIME`, `JSON`) recognized first. `None` when the
+/// declared type implies no specific storage class.
+fn deduced_column_type(declared_type: &str) -> Option<Type> {
+    let declared_type = declared_type.to_ascii_uppercase();
+    // A type name may carry arguments, e.g. `VARCHAR(10)`.
+    let base = declared_type
+        .split('(')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let type_ = match base.as_str() {
+        "BOOLEAN" | "BOOL" => Type::Bool,
+        "DATETIME" | "TIMESTAMP" => Type::DateTimeNaive,
+        "JSON" => Type::Json,
+        "NUMERIC" | "DECIMAL" => Type::Float,
+        _ if base.contains("INT") => Type::Int,
+        _ if ["CHAR", "CLOB", "TEXT"].iter().any(|t| base.contains(t)) => Type::String,
+        _ if base.contains("BLOB") => Type::Bytes,
+        _ if ["REAL", "FLOA", "DOUB"].iter().any(|t| base.contains(t)) => Type::Float,
+        _ => return None,
+    };
+    Some(type_)
+}
+
+/// Deduces the columns of a table or a view from `PRAGMA table_xinfo`: the
+/// `SQLite` half of `schema=None` in `pw.io.sqlite.read`. Columns without
+/// `NOT NULL` become optional, except the rowid alias, which can't hold
+/// `NULL`. The columns of the primary key are marked as primary keys; a
+/// table without one is read with the implicit rowid as the row identity.
+/// A column whose declared type implies no storage class (no declared type,
+/// or e.g. `DATE`) is deduced as `typing.Any`, with a warning.
+pub fn explore_schema(path: &str, table_name: &str) -> Result<Vec<ExploredField>, ReadError> {
+    let connection = SqliteConnection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(SqliteError::from)?;
+    verify_is_sqlite_database(&connection)?;
+    let mut stmt = connection
+        .prepare(&format!(
+            "PRAGMA table_xinfo({})",
+            quote_sqlite_identifier(table_name)
+        ))
+        .map_err(SqliteError::from)?;
+    let columns: Vec<(String, String, bool, i64, i64)> = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get("name")?,
+                row.get("type")?,
+                row.get("notnull")?,
+                row.get("pk")?,
+                row.get("hidden")?,
+            ))
+        })
+        .and_then(Iterator::collect)
+        .map_err(SqliteError::from)?;
+    if columns.is_empty() {
+        return Err(SqliteError::DeductionTableNotFound(table_name.to_string()).into());
+    }
+    let lookup = sqlite_table_columns(&connection, table_name).map_err(SqliteError::from)?;
+    let rowid_alias: HashSet<String> = lookup
+        .regular
+        .iter()
+        .filter(|column| column.is_integer_pk)
+        .map(|column| column.name.clone())
+        .collect();
+    Ok(columns
+        .into_iter()
+        // The hidden columns of a virtual table aren't returned by
+        // `SELECT *`, so they aren't a part of the table's schema.
+        .filter(|(.., hidden)| *hidden != TABLE_XINFO_HIDDEN_VIRTUAL_TABLE)
+        .map(|(name, declared_type, notnull, pk, _)| {
+            let type_ = deduced_column_type(&declared_type).unwrap_or_else(|| {
+                warn!(
+                    "Column {name:?} of the SQLite table {table_name:?} has the declared type \
+                     {declared_type:?}, which implies no specific storage class; it is deduced \
+                     as typing.Any. Pass an explicit schema to read it as a specific type."
+                );
+                Type::Any
+            });
+            let type_ = if notnull || rowid_alias.contains(&name) || type_ == Type::Any {
+                type_
+            } else {
+                Type::Optional(type_.into())
+            };
+            let mut field = ExploredField::new(name, type_);
+            field.primary_key = pk > 0;
+            field
+        })
+        .collect())
 }
 
 fn columns_missing_from<'a>(

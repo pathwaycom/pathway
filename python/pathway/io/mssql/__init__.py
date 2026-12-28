@@ -15,6 +15,7 @@ from pathway.internals.table_io import table_from_datasource
 from pathway.internals.trace import trace_user_frame
 from pathway.io._utils import (
     SNAPSHOT_OUTPUT_TABLE_TYPE,
+    explore_schema,
     get_column_index,
     init_mode_from_str,
     read_schema,
@@ -38,7 +39,7 @@ def _validate_identifier(arg_name: str, value: str) -> None:
 def read(
     connection_string: str,
     table_name: str,
-    schema: type[Schema],
+    schema: type[Schema] | None = None,
     *,
     mode: Literal["static", "streaming"] = "streaming",
     schema_name: str = "dbo",
@@ -113,7 +114,16 @@ def read(
         connection_string: ADO.NET-style connection string for the MSSQL database.
             Example: ``"Server=tcp:localhost,1433;Database=mydb;User Id=sa;Password=pass;TrustServerCertificate=true"``
         table_name: Name of the table to read from.
-        schema: Schema of the resulting table.
+        schema: Schema of the resulting table. If omitted, it is deduced from the
+            SQL Server catalog when the table is constructed: every column is read,
+            its type follows the type conversion table of the input connector
+            (alias types are deduced from their base types), nullable columns
+            become optional, and the columns of the table's primary key are marked
+            as primary keys. A column of a type the connector cannot read (e.g.
+            ``MONEY`` or ``SQL_VARIANT``) makes the deduction fail, and so does a
+            table without a primary key, since the connector requires one. The
+            deduced schema is logged, so it can be copied into the code.
+            Persistence and multi-process runs require an explicit schema.
         mode: ``"streaming"`` (the default) uses CDC for real-time change
             tracking via the transaction log; requires CDC to be enabled on the
             database and table. ``"static"`` reads the full table once as a
@@ -250,10 +260,36 @@ def read(
     _validate_identifier("table_name", table_name)
     _validate_identifier("schema_name", schema_name)
 
+    cdc_enabled = mode == "streaming"
+    schema_is_deduced = schema is None
+
+    data_storage = api.DataStorage(
+        storage_type="mssql",
+        connection_string=connection_string,
+        table_name=table_name,
+        schema_name=schema_name,
+        mode=(
+            api.ConnectorMode.STATIC if not cdc_enabled else api.ConnectorMode.STREAMING
+        ),
+        deduced_schema=schema_is_deduced,
+    )
+    if schema is None:
+        schema = explore_schema(
+            data_storage,
+            source_description=f"the SQL Server table {schema_name}.{table_name}",
+        )
+
     schema, api_schema = read_schema(schema)
 
     primary_key_columns = schema.primary_key_columns()
     if not primary_key_columns:
+        if schema_is_deduced:
+            raise ValueError(
+                f"The SQL Server table {schema_name}.{table_name} has no primary key, "
+                "while pw.io.mssql.read requires one. Pass an explicit schema that "
+                "marks the column(s) identifying a row with "
+                "pw.column_definition(primary_key=True)."
+            )
         raise ValueError(
             "pw.io.mssql.read requires at least one primary key column in the schema. "
             "Mark the column(s) that form the table's primary key with "
@@ -272,17 +308,6 @@ def read(
             "same Pathway key and CDC tracking would silently merge unrelated rows."
         )
 
-    cdc_enabled = mode == "streaming"
-
-    data_storage = api.DataStorage(
-        storage_type="mssql",
-        connection_string=connection_string,
-        table_name=table_name,
-        schema_name=schema_name,
-        mode=(
-            api.ConnectorMode.STATIC if not cdc_enabled else api.ConnectorMode.STREAMING
-        ),
-    )
     data_format = api.DataFormat(
         format_type="transparent",
         session_type=api.SessionType.UPSERT,

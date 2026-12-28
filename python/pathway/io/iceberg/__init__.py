@@ -12,7 +12,12 @@ from pathway.internals.schema import Schema
 from pathway.internals.table import Table
 from pathway.internals.table_io import table_from_datasource
 from pathway.internals.trace import trace_user_frame
-from pathway.io._utils import _get_unique_name, internal_connector_mode, read_schema
+from pathway.io._utils import (
+    _get_unique_name,
+    explore_schema,
+    internal_connector_mode,
+    read_schema,
+)
 
 _REST_CATALOG_TYPE_NAME = "rest"
 _GLUE_CATALOG_TYPE_NAME = "glue"
@@ -103,7 +108,7 @@ def read(
     catalog: RestCatalog | GlueCatalog,
     namespace: list[str],
     table_name: str,
-    schema: type[Schema],
+    schema: type[Schema] | None = None,
     *,
     mode: Literal["streaming", "static"] = "streaming",
     autocommit_duration_ms: int | None = 1500,
@@ -147,7 +152,23 @@ def read(
         catalog: Settings for Iceberg catalog connection.
         namespace: The name of the namespace containing the table read.
         table_name: The name of the table to be read.
-        schema: Schema of the resulting table.
+        schema: Schema of the resulting table. If omitted, it is deduced when the
+            table is constructed. For a table created by ``pw.io.iceberg.write``,
+            the schema (excluding the special ``time`` and ``diff`` fields) is read
+            back from the table properties, where the writer stores it. For any
+            other table, the columns are deduced from their Iceberg types:
+            ``int`` and ``long`` become ``int``, ``float``, ``double`` and
+            ``decimal`` become ``float``, ``date``, ``timestamp`` and
+            ``timestamp_ns`` become ``pw.DateTimeNaive``, ``timestamptz`` and
+            ``timestamptz_ns`` become ``pw.DateTimeUtc``, ``time`` becomes
+            ``pw.Duration``, ``string`` and ``uuid`` become ``str``, ``binary``
+            and ``fixed`` become ``bytes``, a ``list`` becomes a ``list``, and a
+            ``struct`` or a ``map`` with string keys becomes ``pw.Json``; optional
+            fields become optional columns and field docs become column
+            descriptions. The identifier fields of the table schema become the
+            primary key, so a table without them requires an explicit schema.
+            The deduced schema is logged, so it can be copied into the code.
+            Persistence and multi-process runs require an explicit schema.
         mode: Denotes how the engine polls the new data from the source. Currently
             ``"streaming"`` and ``"static"`` are supported. If set to ``"streaming"``
             the engine will wait for the updates in the specified lake. It will track
@@ -224,21 +245,38 @@ def read(
 
     """
 
-    if schema.primary_key_columns() is None:
-        raise ValueError(
-            "Iceberg reader requires explicit primary key fields specification"
-        )
-
     _check_entitlements("iceberg")
-    schema, api_schema = read_schema(schema)
 
+    schema_is_deduced = schema is None
     data_storage = api.DataStorage(
         storage_type="iceberg",
         iceberg_catalog=catalog._to_engine(),
         table_name=table_name,
         namespace=namespace,
         mode=internal_connector_mode(mode),
+        deduced_schema=schema_is_deduced,
     )
+    if schema is None:
+        schema = explore_schema(
+            data_storage,
+            source_description=(
+                f"the Iceberg table {'.'.join([*namespace, table_name])}"
+            ),
+        )
+
+    if schema.primary_key_columns() is None:
+        if schema_is_deduced:
+            raise ValueError(
+                f"The Iceberg table {'.'.join([*namespace, table_name])} has no "
+                "identifier fields, while pw.io.iceberg.read requires a primary key. "
+                "Pass an explicit schema that marks the column(s) identifying a row "
+                "with pw.column_definition(primary_key=True)."
+            )
+        raise ValueError(
+            "Iceberg reader requires explicit primary key fields specification"
+        )
+
+    schema, api_schema = read_schema(schema)
     data_format = api.DataFormat(
         format_type="transparent",
         **api_schema,

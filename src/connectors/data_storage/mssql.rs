@@ -19,6 +19,7 @@ use crate::connectors::data_storage::{
     CommitPossibility, ConnectorMode, ConversionError, SqlQueryTemplate, StopSignal, TableContext,
     TableWriterInitMode, ValuesMap,
 };
+use crate::connectors::exploration::ExploredField;
 use crate::connectors::metadata::MssqlMetadata;
 use crate::connectors::offset::{Offset, OffsetKey, OffsetValue, EMPTY_OFFSET};
 use crate::connectors::socket_guard::{connect_tcp_guarded, SilenceProfile, StallGuard};
@@ -313,6 +314,26 @@ pub enum MssqlError {
          delete the persistence directory and restart to trigger a full table rescan"
     )]
     CdcLsnOutOfRetention,
+
+    /// Schema deduction found no table or view with the given name.
+    #[error(
+        "table or view {schema}.{table} was not found in the SQL Server database, so its \
+         schema cannot be deduced; check that table_name and schema_name are spelled correctly"
+    )]
+    DeductionTableNotFound { schema: String, table: String },
+
+    /// A column of the table has a type the reader cannot parse, so no schema
+    /// can be deduced for it.
+    #[error(
+        "column {column:?} of table {schema}.{table} has SQL Server type {column_type:?}, \
+         which pw.io.mssql.read cannot read; pass an explicit schema that omits this column"
+    )]
+    UnreadableColumnType {
+        schema: String,
+        table: String,
+        column: String,
+        column_type: String,
+    },
 }
 
 /// Wrap a SQL Server identifier in brackets, doubling any embedded `]`
@@ -350,6 +371,114 @@ pub fn config_from_connection_string(
     config.handshake_timeout(None);
     config.command_timeout(None);
     Ok(config)
+}
+
+/// The Pathway type the reader produces for a SQL Server column, as
+/// documented in the read-side type conversion table. `type_name` is the
+/// name of the column's system type, so that alias types (e.g. `sysname`)
+/// are deduced from their base types. `None` when the reader has no mapping
+/// for the type.
+fn deduced_column_type(type_name: &str) -> Option<Type> {
+    let type_ = match type_name {
+        "bit" => Type::Bool,
+        "tinyint" | "smallint" | "int" | "bigint" => Type::Int,
+        "real" | "float" | "decimal" | "numeric" => Type::Float,
+        "char" | "varchar" | "text" | "nchar" | "nvarchar" | "ntext" | "uniqueidentifier"
+        | "xml" => Type::String,
+        // `timestamp` is the system name of `rowversion`, an 8-byte binary.
+        "binary" | "varbinary" | "image" | "timestamp" => Type::Bytes,
+        "date" | "datetime" | "datetime2" | "smalldatetime" => Type::DateTimeNaive,
+        "datetimeoffset" => Type::DateTimeUtc,
+        "time" => Type::Duration,
+        _ => return None,
+    };
+    Some(type_)
+}
+
+/// Deduces the columns of a table or a view from the SQL Server catalog:
+/// the SQL Server half of `schema=None` in `pw.io.mssql.read`. The columns
+/// come in their declaration order, nullable columns become optional, and
+/// the columns of the table's primary key are marked as primary keys. A
+/// column of a type the reader cannot parse fails the deduction.
+pub fn explore_schema(
+    config: &Config,
+    schema_name: &str,
+    table_name: &str,
+) -> Result<Vec<ExploredField>, ReadError> {
+    let runtime = create_async_tokio_runtime()?;
+    let qualified_lit = n_string_literal(&qualified_table_name(schema_name, table_name));
+    // `system_type_id` rather than `user_type_id`: an alias type is read as
+    // its base type, so it is deduced as one.
+    let query = format!(
+        "SELECT c.name, TYPE_NAME(c.system_type_id), c.is_nullable, \
+             CAST(CASE WHEN pk.column_id IS NULL THEN 0 ELSE 1 END AS BIT) \
+         FROM sys.columns c \
+         JOIN sys.objects o ON c.object_id = o.object_id \
+         LEFT JOIN ( \
+             SELECT ic.object_id, ic.column_id FROM sys.index_columns ic \
+             JOIN sys.indexes i ON i.object_id = ic.object_id AND i.index_id = ic.index_id \
+             WHERE i.is_primary_key = 1 \
+         ) pk ON pk.object_id = c.object_id AND pk.column_id = c.column_id \
+         WHERE o.object_id = OBJECT_ID({qualified_lit}) AND o.type IN ('U', 'V') \
+         ORDER BY c.column_id"
+    );
+    let columns: Vec<(String, String, bool, bool)> = execute_with_retries_if(
+        || {
+            runtime.block_on(async {
+                let mut client = connect_mssql(config, SilenceProfile::Reader)
+                    .await
+                    .map_err(mssql_read_err)?;
+                let rows = client
+                    .simple_query(&query)
+                    .await
+                    .map_err(mssql_read_err)?
+                    .into_first_result()
+                    .await
+                    .map_err(mssql_read_err)?;
+                Ok(rows
+                    .iter()
+                    .map(|row| {
+                        (
+                            row.get::<&str, _>(0).unwrap_or_default().to_string(),
+                            row.get::<&str, _>(1).unwrap_or_default().to_lowercase(),
+                            row.get::<bool, _>(2).unwrap_or(true),
+                            row.get::<bool, _>(3).unwrap_or(false),
+                        )
+                    })
+                    .collect())
+            })
+        },
+        is_transient_read,
+        RetryConfig::default(),
+        MAX_MSSQL_RETRIES,
+    )?;
+    if columns.is_empty() {
+        return Err(ReadError::Mssql(MssqlError::DeductionTableNotFound {
+            schema: schema_name.to_string(),
+            table: table_name.to_string(),
+        }));
+    }
+    columns
+        .into_iter()
+        .map(|(name, type_name, is_nullable, is_primary_key)| {
+            let Some(type_) = deduced_column_type(&type_name) else {
+                return Err(ReadError::Mssql(MssqlError::UnreadableColumnType {
+                    schema: schema_name.to_string(),
+                    table: table_name.to_string(),
+                    column: name,
+                    column_type: type_name,
+                }));
+            };
+            let type_ = if is_nullable {
+                Type::Optional(type_.into())
+            } else {
+                type_
+            };
+            let mut field = ExploredField::new(name, type_);
+            field.primary_key = is_primary_key;
+            Ok(field)
+        })
+        .collect()
 }
 
 async fn connect_mssql(
@@ -562,7 +691,13 @@ impl MssqlReader {
                     Some(ColumnData::DateTimeOffset(_))
                 ) =>
             {
-                let dt: Option<chrono::DateTime<chrono::Utc>> = row.get(col_idx);
+                // TDS stores a DATETIMEOFFSET as the UTC instant plus the
+                // offset. tiberius' `DateTime<Utc>` conversion subtracts the
+                // offset from the already-UTC instant once more, so the value
+                // is read with its offset and converted to UTC here.
+                let dt: Option<chrono::DateTime<chrono::Utc>> = row
+                    .get::<chrono::DateTime<chrono::FixedOffset>, _>(col_idx)
+                    .map(|dt| dt.with_timezone(&chrono::Utc));
                 match dt {
                     Some(dt) => crate::engine::DateTimeUtc::try_from(dt)
                         .map(Value::DateTimeUtc)
