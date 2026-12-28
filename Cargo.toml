@@ -74,7 +74,7 @@ jemallocator = { version = "0.5.4", features = ["stats", "disable_initial_exec_t
 jmespath = "0.5.0"
 libc = "0.2.172"
 log = { version = "0.4.27", features = ["std"] }
-lz4_flex = "1.0.0"
+lz4_flex = "1.0.1"
 # MongoDB 3.9 drops support for servers older than 4.4.
 mongodb = { version = "~3.8.2", features = ["sync"] }
 mysql = { version = "28.0.4", features = ["binlog"] }
@@ -133,7 +133,7 @@ tempfile = "3.20.0"
 thiserror = "2.0.21"
 tiberius = { version = "0.13.0", default-features = false, features = ["tds73", "winauth", "rustls", "chrono"] }
 timely = { path = "./external/timely-dataflow/timely", features = ["bincode"] }
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "time", "net", "io-util", "macros", "test-util"] }
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "time", "net", "io-util", "macros", "test-util"] }
 tokio-util = { version = "0.7.20", features = ["compat"] }
 tonic = { version = "0.14.11", features = ["tls-native-roots"] }
 typetag = "0.2.21"
