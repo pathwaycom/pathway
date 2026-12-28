@@ -150,7 +150,9 @@ all = [
 ]
 # Core package tests do not require the ML/document dependency stack.
 tests-core = [
-    "pytest >= 9.0.3, < 10.0.0",
+    # 9.1/9.2 can crash when another thread registers a logger during capture.
+    # Remove this cap once https://github.com/pytest-dev/pytest/issues/15237 is released.
+    "pytest >= 9.0.3, < 9.1.0",
     "pytest-xdist >= 3.8.0, < 4.0.0",
     "pytest-rerunfailures >= 16.2, < 17.0",
     "pytest-asyncio >= 1.2.0",
