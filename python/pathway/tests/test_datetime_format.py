@@ -9,6 +9,7 @@ import pytest
 
 import pathway as pw
 from pathway.internals import api
+from pathway.tests.utils import only_with_license_key
 
 ERROR = "error"
 
@@ -333,27 +334,42 @@ class _FormattedSchema(pw.Schema):
 
 
 @pytest.mark.parametrize(
-    "read",
+    "connector_name,read",
     [
-        lambda tmp_path: pw.io.sqlite.read(
-            tmp_path / "db.sqlite", "events", _FormattedSchema
+        (
+            "sqlite",
+            lambda tmp_path: pw.io.sqlite.read(
+                tmp_path / "db.sqlite", "events", _FormattedSchema
+            ),
         ),
-        lambda tmp_path: pw.io.deltalake.read(tmp_path, _FormattedSchema),
-        lambda tmp_path: pw.io.debezium.read(
-            {"bootstrap.servers": "localhost:9092", "group.id": "group"},
-            "events",
-            schema=_FormattedSchema,
+        (
+            "deltalake",
+            lambda tmp_path: pw.io.deltalake.read(tmp_path, _FormattedSchema),
         ),
-        lambda tmp_path: pw.io.pulsar.read(
-            "pulsar://localhost:6650",
-            "events",
-            format="avro",
-            schema=_FormattedSchema,
+        (
+            "debezium",
+            lambda tmp_path: pw.io.debezium.read(
+                {"bootstrap.servers": "localhost:9092", "group.id": "group"},
+                "events",
+                schema=_FormattedSchema,
+            ),
+        ),
+        (
+            "pulsar-avro",
+            lambda tmp_path: pw.io.pulsar.read(
+                "pulsar://localhost:6650",
+                "events",
+                format="avro",
+                schema=_FormattedSchema,
+            ),
         ),
     ],
     ids=["sqlite", "deltalake", "debezium", "pulsar-avro"],
 )
-def test_connector_that_does_not_read_strings_rejects_format(tmp_path, read):
+@only_with_license_key("connector_name", ["deltalake", "pulsar-avro"])
+def test_connector_that_does_not_read_strings_rejects_format(
+    tmp_path, connector_name, read
+):
     with pytest.raises(ValueError, match="column `ts` has a date-time format, but"):
         read(tmp_path)
 

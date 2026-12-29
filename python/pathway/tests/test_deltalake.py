@@ -727,6 +727,7 @@ def test_deltalake_deduces_schema_of_table_written_by_other_tools(
     assert result == [(1, "one", 1.5, ["a"]), (2, None, None, [])]
 
 
+@only_with_license_key
 def test_deltalake_schema_deduction_rejects_struct_columns(tmp_path: pathlib.Path):
     schema = pa.schema(
         [pa.field("k", pa.int64()), pa.field("s", pa.struct([("a", pa.int64())]))]
