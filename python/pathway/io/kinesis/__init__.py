@@ -58,6 +58,12 @@ def read(
     See the `nested-schema guide </developers/user-guide/connect/schema/#nested-json-schemas-and-field-access>`_
     for supported types, encodings and error handling.
 
+    Streams with server-side encryption (SSE) enabled work out of the box, as
+    Kinesis decrypts records transparently on ``GetRecords``. If the stream uses
+    a customer-managed AWS KMS key, ensure the IAM role used by the connector
+    has ``kms:Decrypt`` permission on that key. To enable SSE on a stream, use
+    ``aws kinesis start-stream-encryption`` or your infrastructure tooling.
+
     Args:
         stream_name: The name of the data stream to be read.
         schema: The table schema, used only when the format is set to ``"json"``.
@@ -221,6 +227,13 @@ def write(
     Streams ``table`` into an
     `AWS Kinesis stream <https://docs.aws.amazon.com/streams/latest/dev/introduction.html>`_.
     The connection settings are retrieved from the environment.
+
+    Streams with server-side encryption (SSE) enabled work out of the box, as
+    Kinesis encrypts records transparently on ``PutRecords``. If the stream uses
+    a customer-managed AWS KMS key, ensure the IAM role used by the connector
+    has ``kms:GenerateDataKey`` permission on that key. To enable SSE on a
+    stream, use ``aws kinesis start-stream-encryption`` or your infrastructure
+    tooling.
 
     Args:
         table: The table to write.
