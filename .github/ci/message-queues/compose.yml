@@ -1,0 +1,84 @@
+# Keep all brokers on an internal network without published host ports.
+networks:
+  default:
+    internal: true
+
+services:
+  kafka:
+    image: bitnamilegacy/kafka:4.0.0-debian-12-r10
+    environment:
+      KAFKA_CFG_NODE_ID: "0"
+      KAFKA_CFG_PROCESS_ROLES: controller,broker
+      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: 0@kafka:9093
+      KAFKA_CFG_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_CFG_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CFG_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CFG_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_CFG_MESSAGE_MAX_BYTES: "20000000"
+      # Each test creates a new single-member consumer group.
+      KAFKA_CFG_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+    healthcheck:
+      test: ["CMD", "kafka-topics.sh", "--bootstrap-server", "kafka:9092", "--list"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.5.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: PLAINTEXT://kafka:9092
+      SCHEMA_REGISTRY_KAFKASTORE_TOPIC_REPLICATION_FACTOR: "1"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8081/subjects"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  nats:
+    image: nats:2.15.0
+
+  nats-js:
+    image: nats:2.15.0
+    command: ["-js", "-store_dir=/data/jetstream"]
+
+  mqtt:
+    image: eclipse-mosquitto:1.6.15-openssl
+
+  mqtt-persistent:
+    image: eclipse-mosquitto:1.6.15-openssl
+    # Keep all queued and unacknowledged messages across client restarts.
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        printf 'port 1883\nallow_anonymous true\nmax_inflight_messages 0\nmax_queued_messages 0\n' > /tmp/mosquitto.conf
+        exec mosquitto -c /tmp/mosquitto.conf
+
+  tests:
+    build:
+      context: ../../../dist
+      dockerfile: ../.github/ci/message-queues/Dockerfile
+    depends_on:
+      schema-registry:
+        condition: service_healthy
+      nats:
+        condition: service_started
+      nats-js:
+        condition: service_started
+      mqtt:
+        condition: service_started
+      mqtt-persistent:
+        condition: service_started
+    volumes:
+      - ../../../integration_tests:/tests/integration_tests:ro
+      - ../../../test-results:/test-results
+    command: >-
+      python -m pytest -v -ra --dist worksteal -n 2 --timeout=900
+      --junitxml=/test-results/message-queues.xml
+      integration_tests/kafka

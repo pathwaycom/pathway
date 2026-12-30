@@ -37,6 +37,8 @@ from .utils import (
     pulsar_subscribe,
 )
 
+pytestmark = pytest.mark.usefixtures("requires_license")
+
 WAIT_TIMEOUT_SECS = 30
 
 # How long the broker stays unreachable in the outage test. The client
