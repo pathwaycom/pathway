@@ -130,6 +130,56 @@ result = table.windowby(
 pw.debug.compute_and_print(result, include_id=False)
 # -
 
+# ## Windows per several columns
+#
+# In all the examples above, `instance=table.name` makes Pathway compute windows separately for each chocoholic. The value of `instance` for a window is available in `reduce` as `pw.this._pw_instance`.
+#
+# Sometimes one column is not enough. Suppose each record also says whether the bar was dark or milk chocolate, and you want the consumption of each person for each kind of chocolate. Pass a tuple of the columns, built with `pw.make_tuple`, as `instance`. Windows are then computed for every combination of their values, and `pw.this._pw_instance[0]`, `pw.this._pw_instance[1]`, ... give the components back in the order in which you passed them.
+
+# +
+flavors = pw.debug.table_from_markdown(
+    """
+    | flavor
+ 0  | dark
+ 1  | milk
+ 2  | dark
+ 3  | milk
+ 4  | milk
+ 5  | dark
+ 6  | dark
+ 7  | milk
+ 8  | dark
+ 9  | dark
+ 10 | milk
+ 11 | milk
+ 12 | dark
+ 13 | dark
+ 14 | milk
+ 15 | milk
+ 16 | dark
+ 17 | dark
+"""
+)
+table_with_flavors = table + flavors
+
+result = table_with_flavors.windowby(
+    table_with_flavors.time,
+    window=pw.temporal.tumbling(duration=timedelta(hours=5)),
+    instance=pw.make_tuple(table_with_flavors.name, table_with_flavors.flavor),
+).reduce(
+    name=pw.this._pw_instance[0],
+    flavor=pw.this._pw_instance[1],
+    window_start=pw.this._pw_window_start,
+    window_end=pw.this._pw_window_end,
+    chocolate_bars=pw.reducers.sum(pw.this.chocolate_bars),
+)
+
+# Print the result
+pw.debug.compute_and_print(result, include_id=False)
+# -
+
+# The same `instance` works with session and sliding windows.
+
 # ## Conclusion
 #
 # In this guide, you've mastered the use of the windowby-reduce scheme in the Pathway Live Data Framework library, a robust tool for time-series data aggregation. The three types of window functions—session, sliding, and tumbling—have been unveiled, each with its unique way of segmenting data. A playful example of chocolate consumption illuminated their practical application. As you continue to delve into data analysis, check out the tutorial [Detecting suspicious user activity with Tumbling Window group-by](/developers/templates/etl/suspicious_activity_tumbling_window), which utilizes the tumbling window function to spot unusual user behavior. Continue exploring, and elevate your data analysis prowess.

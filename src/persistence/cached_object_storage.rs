@@ -2,6 +2,7 @@ use log::{debug, error, info, warn};
 use std::cmp::{max, min};
 use std::collections::hash_map::Iter;
 use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
 use std::mem::take;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,6 +27,10 @@ pub type SharedCachedObjectsExternalAccessor = Arc<Mutex<CachedObjectsExternalAc
 
 pub const BLOB_EXTENSION: &str = ".blob";
 pub const METADATA_EXTENSION: &str = ".metadata";
+
+// Append-only extension: old batches have no trailer, and the original
+// FileLikeMetadata encoding stays intact (including inside event vectors).
+const FILE_STATE_EXTENSION: &[u8] = b"PWFS0001";
 
 const EMPTY_STORAGE_VERSION: CachedObjectVersion = 0;
 const EMPTY_STORAGE_BATCH_ID: CachedObjectsBatchId = 0;
@@ -242,7 +247,61 @@ impl EventsBatch {
             self.events.sort_by_key(|event| event.version);
             self.is_sorted = true;
         }
-        bincode::serialize(self).map_err(|err| PersistenceError::Bincode(*err))
+        let mut bytes = bincode::serialize(self).map_err(|err| PersistenceError::Bincode(*err))?;
+        let file_states: Vec<_> = self
+            .events
+            .iter()
+            .map(|event| match &event.type_ {
+                EventType::Update(metadata) => (metadata.inode, metadata.needs_final_read),
+                EventType::Delete => (None, false),
+            })
+            .collect();
+        if file_states
+            .iter()
+            .any(|(inode, pending)| inode.is_some() || *pending)
+        {
+            bytes.extend_from_slice(FILE_STATE_EXTENSION);
+            bytes.extend(
+                bincode::serialize(&file_states).map_err(|err| PersistenceError::Bincode(*err))?,
+            );
+        }
+        Ok(bytes)
+    }
+
+    fn deserialize(bytes: &[u8]) -> Result<Self, PersistenceError> {
+        let mut cursor = Cursor::new(bytes);
+        let mut batch: Self = bincode::deserialize_from(&mut cursor)
+            .map_err(|err| PersistenceError::Bincode(*err))?;
+        let consumed = usize::try_from(cursor.position())
+            .expect("the cursor position is bounded by the length of a slice");
+        let remaining = &bytes[consumed..];
+        if remaining.is_empty() {
+            return Ok(batch);
+        }
+        let extension = remaining
+            .strip_prefix(FILE_STATE_EXTENSION)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Unknown cached file state extension",
+                )
+            })?;
+        let states: Vec<(Option<u64>, bool)> =
+            bincode::deserialize(extension).map_err(|err| PersistenceError::Bincode(*err))?;
+        if states.len() != batch.events.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Cached file state extension does not match its events",
+            )
+            .into());
+        }
+        for (event, (inode, needs_final_read)) in batch.events.iter_mut().zip(states) {
+            if let EventType::Update(metadata) = &mut event.type_ {
+                metadata.inode = inode;
+                metadata.needs_final_read = needs_final_read;
+            }
+        }
+        Ok(batch)
     }
 
     fn start_new_batch(&mut self) {
@@ -761,11 +820,17 @@ impl SqliteObjectsSnapshot {
 }
 
 fn serialize_metadata(metadata: &FileLikeMetadata) -> Result<Vec<u8>, PersistenceError> {
-    bincode::serialize(metadata).map_err(|err| PersistenceError::Bincode(*err))
+    // This SQLite cache is ephemeral and is always created by this binary.
+    bincode::serialize(&(metadata, metadata.inode, metadata.needs_final_read))
+        .map_err(|err| PersistenceError::Bincode(*err))
 }
 
 fn deserialize_metadata(serialized: &[u8]) -> Result<FileLikeMetadata, PersistenceError> {
-    bincode::deserialize(serialized).map_err(|err| PersistenceError::Bincode(*err))
+    let (mut metadata, inode, needs_final_read): (FileLikeMetadata, Option<u64>, bool) =
+        bincode::deserialize(serialized).map_err(|err| PersistenceError::Bincode(*err))?;
+    metadata.inode = inode;
+    metadata.needs_final_read = needs_final_read;
+    Ok(metadata)
 }
 
 pub struct CachedObjectStorage {
@@ -833,8 +898,7 @@ impl CachedObjectStorage {
             }
 
             let object = external_accessor.backend.get_value(&key)?;
-            let mut batch: EventsBatch =
-                bincode::deserialize(&object).map_err(|err| PersistenceError::Bincode(*err))?;
+            let mut batch = EventsBatch::deserialize(&object)?;
             assert!(batch.is_sorted);
 
             // The object can be removed in one of the following cases:

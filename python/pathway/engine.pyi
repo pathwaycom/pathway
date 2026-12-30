@@ -23,6 +23,7 @@ from pathway.internals.api import (
 from pathway.internals.column_path import ColumnPath
 from pathway.internals.dtype import DType
 from pathway.internals.monitoring import StatsMonitor
+from pathway.internals.schema import Schema
 
 _T = TypeVarTuple("_T")
 
@@ -633,7 +634,11 @@ class Scope:
         self, orig_table: Table, new_table: Table, table_properties: TableProperties
     ) -> Table: ...
     def override_table_universe(
-        self, orig_table: Table, new_table: Table, table_properties: TableProperties
+        self,
+        orig_table: Table,
+        new_table: Table,
+        table_properties: TableProperties,
+        check_keys: bool = True,
     ) -> Table: ...
     def reindex_table(
         self,
@@ -929,12 +934,12 @@ class PsqlReplicationSettings:
         connection_string: str,
         publication_name: str,
         replication_slot_name: str | None,
-        snapshot_name: str | None,
     ) -> None: ...
 
 class DataStorage:
     mode: ConnectorMode
     def emits_source_completion(self) -> bool: ...
+    def reads_datetime_formats(self, data_format: DataFormat) -> bool: ...
     def __init__(
         self,
         storage_type: str,
@@ -1026,6 +1031,8 @@ class ValueField:
     ): ...
     def set_default(self, *args, **kwargs): ...
     def set_metadata(self, *args, **kwargs): ...
+    def set_json_schema(self, schema: str) -> None: ...
+    def set_format(self, format: str) -> None: ...
 
 class PythonSubject:
     def __init__(self, *args, **kwargs): ...
@@ -1136,6 +1143,44 @@ class TelemetryConfig:
     ) -> TelemetryConfig: ...
     def with_trace_parent(self, trace_parent: str | None) -> TelemetryConfig: ...
 
+class PythonTelemetry:
+    def __init__(self, config: TelemetryConfig, *, python_version: str) -> None: ...
+    def start_span(
+        self,
+        name: str,
+        *,
+        parent: tuple[int, int, int, bool] | None = None,
+        attributes: dict[str, bool | int | float | str | list[str]] | None = None,
+    ) -> PythonSpan | None: ...
+    def emit_log(
+        self,
+        *,
+        scope: str,
+        timestamp_ns: int,
+        observed_timestamp_ns: int,
+        severity_number: int,
+        severity_text: str,
+        body: Any,
+        attributes: dict[str, Any],
+        trace_context: tuple[int, int, int] | None = None,
+    ) -> None: ...
+    def close(self) -> None: ...
+    @staticmethod
+    def wait_for_pending_exports() -> None: ...
+
+class PythonSpan:
+    trace_id: int
+    span_id: int
+    trace_flags: int
+    def record_exception(
+        self,
+        exception_type: str,
+        message: str,
+        stacktrace: str,
+        status_description: str,
+    ) -> None: ...
+    def end(self) -> None: ...
+
 class ExternalIndexFactory:
     @staticmethod
     def usearch_knn_factory(
@@ -1204,10 +1249,13 @@ def check_entitlements(
 ): ...
 def explore_schema(
     data_storage: DataStorage,
+    *,
+    source_description: str,
     format: str | None = None,
-) -> list[tuple[str, str, bool, Value | None, str | None]]: ...
+) -> type[Schema]: ...
 def deserialize(data: bytes) -> Value: ...
-def serialize(value: Value) -> bytes: ...
+def serialize(value: Value | PyObjectWrapper[Any]) -> bytes: ...
+def value_to_json(value: Value) -> str: ...
 def resolve_aws_credentials(
     profile: str | None = None,
 ) -> tuple[str, str, str | None] | None: ...

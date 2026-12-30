@@ -110,6 +110,15 @@ class GenericDataSource(DataSource):
                 "pipeline would never emit any rows. Set autocommit_duration_ms to a "
                 "positive number of milliseconds."
             )
+        if not self.datastorage.reads_datetime_formats(self.dataformat):
+            for name, column in self.schema.columns().items():
+                if column.format is not None:
+                    raise ValueError(
+                        f"column `{name}` has a date-time format, but the "
+                        f"{self.datasource_name} connector does not read date-time "
+                        "values from strings, so the format would not be used. "
+                        "Remove `format` from the column definition."
+                    )
 
     def is_bounded(self) -> bool:
         return self.datastorage.mode == api.ConnectorMode.STATIC

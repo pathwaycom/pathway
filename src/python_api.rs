@@ -108,6 +108,7 @@ use tokio::runtime::Runtime as TokioRuntime;
 use self::external_index_wrappers::{
     PyBruteForceKnnMetricKind, PyExternalIndexData, PyExternalIndexQuery, PyUSearchMetricKind,
 };
+use self::telemetry::{PyPythonSpan, PyPythonTelemetry};
 use self::threads::PythonThreadState;
 
 use crate::connectors::data_format::avro::{AvroFormatter, AvroParser, AvroSchemaProvider};
@@ -150,6 +151,7 @@ use crate::connectors::data_storage::{
     TableWriterInitMode, WeaviateWriter, WriteError, Writer, MQTT_CLIENT_MAX_CHANNEL_SIZE,
 };
 use crate::connectors::data_tokenize::{BufReaderTokenizer, CsvTokenizer, Tokenize};
+use crate::connectors::exploration::ExploredField;
 use crate::connectors::posix_like::PosixLikeReader;
 use crate::connectors::synchronization::ConnectorGroupDescriptor;
 use crate::connectors::{PersistenceMode, SessionType, SnapshotAccess};
@@ -163,10 +165,10 @@ use crate::engine::Config as EngineTelemetryConfig;
 use crate::engine::Timestamp;
 use crate::engine::{
     run_with_new_dataflow_graph, BatchWrapper, ColumnHandle, ColumnPath,
-    ColumnProperties as EngineColumnProperties, DataRow, DateTimeNaive, DateTimeUtc, Duration,
-    ExpressionData, IxKeyPolicy, JoinData, JoinType, Key, KeyImpl, PointerExpression, Reducer,
-    ReducerData, ScopedGraph, TableHandle, TableProperties as EngineTableProperties, Type,
-    UniverseHandle, Value,
+    ColumnProperties as EngineColumnProperties, DataRow, DateTimeFormat, DateTimeNaive,
+    DateTimeUtc, Duration, ExpressionData, IxKeyPolicy, JoinData, JoinType, Key, KeyImpl,
+    PointerExpression, Reducer, ReducerData, ScopedGraph, TableHandle,
+    TableProperties as EngineTableProperties, Type, UniverseHandle, Value,
 };
 use crate::engine::{AnyExpression, Context as EngineContext};
 use crate::engine::{BoolExpression, Error as EngineError};
@@ -187,6 +189,7 @@ use s3::creds::Credentials as AwsCredentials;
 
 mod external_index_wrappers;
 mod logging;
+mod telemetry;
 pub mod threads;
 
 /// Parses a `RabbitMQ` Streams URI (`rabbitmq-stream://user:pass@host:port/vhost`)
@@ -2052,15 +2055,32 @@ impl PyExpression {
     ) -> Option<Self> {
         type Tp = Type;
         match (&source_type, &target_type) {
-            (Tp::Json, Tp::Int | Tp::Float | Tp::Bool | Tp::String) => Some(Self::new(
-                Arc::new(Expression::Any(AnyExpression::JsonToValue(
-                    expr.inner.clone(),
-                    default.inner.clone(),
-                    target_type,
-                    unwrap,
-                ))),
-                expr.gil || default.gil,
-            )),
+            (
+                Tp::Json,
+                Tp::Int
+                | Tp::Float
+                | Tp::Bool
+                | Tp::String
+                | Tp::Json
+                | Tp::Bytes
+                | Tp::DateTimeNaive
+                | Tp::DateTimeUtc
+                | Tp::Duration
+                | Tp::Pointer
+                | Tp::Array(..)
+                | Tp::PyObjectWrapper,
+            ) => {
+                let gil = expr.gil || default.gil || target_type == Tp::PyObjectWrapper;
+                Some(Self::new(
+                    Arc::new(Expression::Any(AnyExpression::JsonToValue(
+                        expr.inner.clone(),
+                        default.inner.clone(),
+                        target_type,
+                        unwrap,
+                    ))),
+                    gil,
+                ))
+            }
             _ => None,
         }
     }
@@ -3750,21 +3770,25 @@ impl Scope {
             orig_table.handle,
             new_table.handle,
             false,
+            true,
             table_properties.0,
         )?;
         Table::new(self_, result_table_handle)
     }
 
+    #[pyo3(signature = (orig_table, new_table, table_properties, check_keys=true))]
     pub fn override_table_universe(
         self_: &Bound<Self>,
         orig_table: PyRef<Table>,
         new_table: PyRef<Table>,
         table_properties: TableProperties,
+        check_keys: bool,
     ) -> PyResult<Py<Table>> {
         let result_table_handle = self_.borrow().graph.restrict_or_override_table_universe(
             orig_table.handle,
             new_table.handle,
             true,
+            check_keys,
             table_properties.0,
         )?;
         Table::new(self_, result_table_handle)
@@ -4529,6 +4553,13 @@ pub fn deserialize(bytes: &[u8]) -> PyResult<Value> {
     let value: Value = bincode::deserialize(bytes)
         .map_err(|e| PyValueError::new_err(format!("failed to deserialize: {e}")))?;
     Ok(value)
+}
+
+#[pyfunction]
+pub fn value_to_json(value: Value) -> PyResult<String> {
+    crate::connectors::data_format::serialize_value_to_json(&value)
+        .map(|value| value.to_string())
+        .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
 #[pyfunction]
@@ -5580,7 +5611,6 @@ pub struct PsqlReplicationSettings {
     connection_string: String,
     publication_name: String,
     replication_slot_name: Option<String>,
-    snapshot_name: Option<String>,
 }
 
 #[pymethods]
@@ -5590,19 +5620,16 @@ impl PsqlReplicationSettings {
         connection_string,
         publication_name,
         replication_slot_name,
-        snapshot_name,
     ))]
     fn new(
         connection_string: String,
         publication_name: String,
         replication_slot_name: Option<String>,
-        snapshot_name: Option<String>,
     ) -> Self {
         Self {
             connection_string,
             publication_name,
             replication_slot_name,
-            snapshot_name,
         }
     }
 }
@@ -5964,6 +5991,7 @@ pub struct PythonSubject {
     pub seek: Py<PyAny>,
     pub on_persisted_run: Py<PyAny>,
     pub end: Py<PyAny>,
+    pub interrupt_read: Py<PyAny>,
     pub is_internal: bool,
     pub deletions_enabled: bool,
 }
@@ -5971,13 +5999,15 @@ pub struct PythonSubject {
 #[pymethods]
 impl PythonSubject {
     #[new]
-    #[pyo3(signature = (start, read, seek, on_persisted_run, end, is_internal, deletions_enabled))]
+    #[pyo3(signature = (start, read, seek, on_persisted_run, end, interrupt_read, is_internal, deletions_enabled))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         start: Py<PyAny>,
         read: Py<PyAny>,
         seek: Py<PyAny>,
         on_persisted_run: Py<PyAny>,
         end: Py<PyAny>,
+        interrupt_read: Py<PyAny>,
         is_internal: bool,
         deletions_enabled: bool,
     ) -> Self {
@@ -5987,6 +6017,7 @@ impl PythonSubject {
             seek,
             on_persisted_run,
             end,
+            interrupt_read,
             is_internal,
             deletions_enabled,
         }
@@ -6006,11 +6037,18 @@ pub struct ValueField {
     pub default: Option<Value>,
     #[pyo3(get)]
     pub metadata: Option<String>,
+    pub json_schema: Option<crate::connectors::data_format::json_schema::JsonSchema>,
+    pub format: Option<DateTimeFormat>,
 }
 
 impl ValueField {
     fn as_inner_schema_field(&self) -> InnerSchemaField {
-        InnerSchemaField::new(self.type_.clone(), self.default.clone())
+        InnerSchemaField {
+            type_: self.type_.clone(),
+            default: self.default.clone(),
+            json_schema: self.json_schema.clone(),
+            format: self.format.clone(),
+        }
     }
 }
 
@@ -6031,6 +6069,8 @@ impl ValueField {
             source: effective_source,
             default: None,
             metadata: None,
+            json_schema: None,
+            format: None,
         }
     }
 
@@ -6041,6 +6081,45 @@ impl ValueField {
 
     fn set_metadata(&mut self, ob: &Bound<PyString>) -> PyResult<()> {
         self.metadata = Some(ob.extract()?);
+        Ok(())
+    }
+
+    fn set_json_schema(&mut self, schema: &str) -> PyResult<()> {
+        use crate::connectors::data_format::json_schema::{child_path, JsonSchema};
+
+        if self.type_.unoptionalize() != &Type::Json {
+            return Err(PyValueError::new_err(
+                "Nested schemas require a JSON column.",
+            ));
+        }
+        let schema: JsonSchema = serde_json::from_str(schema)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let path = child_path("", &self.name);
+        schema
+            .validate_defaults(&path)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        if let Some(default) = &self.default {
+            let mut value = crate::connectors::data_format::serialize_value_to_json(default)
+                .map_err(|error| PyValueError::new_err(error.to_string()))?;
+            schema
+                .validate(&mut value, &path)
+                .map_err(|error| PyValueError::new_err(error.to_string()))?;
+            self.default = Some(if value.is_null() && self.type_.is_optional() {
+                Value::None
+            } else {
+                Value::from(value)
+            });
+        }
+        self.json_schema = Some(schema);
+        Ok(())
+    }
+
+    fn set_format(&mut self, format: &str) -> PyResult<()> {
+        let format = DateTimeFormat::new(format).map_err(PyValueError::new_err)?;
+        format
+            .check_type(&self.type_)
+            .map_err(PyValueError::new_err)?;
+        self.format = Some(format);
         Ok(())
     }
 }
@@ -6416,6 +6495,19 @@ impl DataStorage {
         )
     }
 
+    /// Whether a reader of this storage with `data_format` reads date-time
+    /// columns from strings with the `format` given in their schema. Text
+    /// formats parse every value from a string; the python connector gets
+    /// strings only for the columns that have a format. The other readers
+    /// convert values on their own and never look at the format.
+    fn reads_datetime_formats(&self, data_format: &DataFormat) -> bool {
+        match data_format.format_type.as_ref() {
+            "dsv" | "jsonlines" => true,
+            "transparent" => self.storage_type == "python",
+            _ => false,
+        }
+    }
+
     #[pyo3(signature = ())]
     fn delta_s3_storage_options(&self) -> PyResult<HashMap<String, String>> {
         let (bucket_name, _) = S3Scanner::deduce_bucket_and_path(self.path()?);
@@ -6534,8 +6626,22 @@ impl DataFormat {
         message_queue_key_field: Option<String>,
         with_special_fields: bool,
         payload_field_indices: Option<Vec<usize>>,
-    ) -> Self {
-        DataFormat {
+    ) -> PyResult<Self> {
+        Python::attach(|py| {
+            if !matches!(
+                format_type.as_str(),
+                "jsonlines" | "dsv" | "bson" | "avro" | "transparent" | "debezium"
+            ) && value_fields
+                .iter()
+                .any(|field| field.borrow(py).json_schema.is_some())
+            {
+                return Err(PyValueError::new_err(
+                    "Nested schemas are supported only for JSON, CSV, BSON, Avro, transparent or Debezium input.",
+                ));
+            }
+            Ok(())
+        })?;
+        Ok(DataFormat {
             format_type,
             key_field_names,
             value_fields,
@@ -6556,7 +6662,7 @@ impl DataFormat {
             message_queue_key_field,
             with_special_fields,
             payload_field_indices,
-        }
+        })
     }
 
     fn is_native_session_used(&self) -> bool {
@@ -7040,6 +7146,7 @@ impl DataStorage {
             self.path()?,
             &self.object_pattern,
             ShardSelector::new(scope.worker_index(), n_readers),
+            self.mode,
         )
         .map_err(|e| PyIOError::new_err(format!("Failed to initialize Filesystem scanner: {e}")))?;
         let storage = PosixLikeReader::new(
@@ -7151,7 +7258,19 @@ impl DataStorage {
             ));
         }
 
-        let reader = PythonReaderBuilder::new(subject, data_format.value_fields_type_map(py));
+        let formatted_fields = data_format
+            .value_fields
+            .iter()
+            .filter_map(|field| {
+                let field = field.borrow(py);
+                field.format.is_some().then(|| field.name.clone())
+            })
+            .collect();
+        let reader = PythonReaderBuilder::new(
+            subject,
+            data_format.value_fields_type_map(py),
+            formatted_fields,
+        );
         Ok((Box::new(reader), 1))
     }
 
@@ -7346,6 +7465,11 @@ impl DataStorage {
             self.object_downloader()?,
             self.delta_storage_options()?,
             data_format.value_fields_type_map(py),
+            data_format
+                .schema(py)?
+                .into_iter()
+                .filter_map(|(name, field)| field.json_schema.map(|schema| (name, schema)))
+                .collect(),
             self.mode,
             self.start_from_timestamp_ms,
             data_format.key_field_names.is_some(),
@@ -7604,18 +7728,6 @@ impl DataStorage {
         // `_metadata` column, or the parser itself.
         let with_metadata = self.with_metadata || parser_needs_source_metadata;
 
-        if scope.is_input_persisted && self.deduced_schema {
-            // The deduction runs anew at every start, while the snapshot
-            // stores the rows of the previous run's schema: a topic
-            // evolution between the runs would fail the replay or silently
-            // shift the old values into the wrong columns.
-            return Err(PyValueError::new_err(
-                "schema deduction (schema=None) cannot be used with persistence: the schema \
-                 would be deduced anew at every restart, while the snapshot stores the rows \
-                 of the schema the previous run deduced — a topic evolution between the runs \
-                 would corrupt or fail the replay. Pass an explicit schema instead",
-            ));
-        }
         let use_partition_readers = pulsar_partition_readers_requested(
             self.pulsar_settings.as_ref(),
             is_static,
@@ -7824,6 +7936,11 @@ impl DataStorage {
             &namespace,
             &table_params,
             data_format.value_fields_type_map(py),
+            data_format
+                .schema(py)?
+                .into_iter()
+                .filter_map(|(name, field)| field.json_schema.map(|schema| (name, schema)))
+                .collect(),
             self.mode,
         )
         .map_err(|e| {
@@ -7972,7 +8089,6 @@ impl DataStorage {
                 connection_string: outer.connection_string,
                 publication_name: outer.publication_name,
                 replication_slot_name: outer.replication_slot_name,
-                snapshot_name: outer.snapshot_name,
             });
 
         let is_append_only = properties
@@ -8073,6 +8189,20 @@ impl DataStorage {
         properties: &ConnectorProperties,
         parser_needs_source_metadata: bool,
     ) -> PyResult<(Box<dyn ReaderBuilder>, usize)> {
+        if scope.is_input_persisted && self.deduced_schema {
+            // The deduction runs anew at every start, while the snapshot
+            // stores the rows of the previous run's schema: a schema
+            // evolution of the source between the runs would fail the
+            // replay or silently shift the old values into the wrong
+            // columns.
+            return Err(PyValueError::new_err(
+                "schema deduction (schema=None) cannot be used with persistence: the schema \
+                 would be deduced anew at every restart, while the snapshot stores the rows \
+                 of the schema the previous run deduced — a schema change of the source \
+                 between the runs would corrupt or fail the replay. Pass an explicit schema \
+                 instead",
+            ));
+        }
         match self.storage_type.as_ref() {
             "fs" => self.construct_fs_reader(scope, data_format),
             "s3" => self.construct_s3_reader(scope, data_format),
@@ -9090,7 +9220,8 @@ impl DataFormat {
                     self.value_field_names(py),
                     DebeziumMessageParser::standard_separator(),
                     self.debezium_db_type,
-                );
+                )
+                .with_schema(self.schema(py)?);
                 Ok(Box::new(parser))
             }
             "jsonlines" => {
@@ -9618,27 +9749,201 @@ impl From<LicenseError> for PyErr {
     }
 }
 
-/// The generic entry point of schema deduction: dispatches to the
-/// `explore_schema` routine of the storage the `DataStorage` describes and
-/// returns, per column, the name, the portable JSON descriptor of the engine
-/// type, whether the source schema defines a (representable) default, that
-/// default itself, and the documentation string. The default travels with an
-/// explicit presence flag because a defined default may legitimately be
-/// `None` — a bare `Option` could not tell "no default" from "defaults to
-/// None" on the Python side. The Python side assembles a `pw.Schema` out of
-/// these, knowing nothing about the storage's own type system.
-type ExploredColumn = (String, String, bool, Option<Value>, Option<String>);
+/// Converts an engine type into the Pathway dtype (`pathway.internals.dtype`)
+/// describing the same values on the Python side.
+fn engine_type_to_dtype<'py>(
+    dtype: &Bound<'py, PyModule>,
+    type_: &Type,
+) -> PyResult<Bound<'py, PyAny>> {
+    let constant = |name: &str| dtype.getattr(name);
+    match type_ {
+        Type::Any => constant("ANY"),
+        Type::Bool => constant("BOOL"),
+        Type::Int => constant("INT"),
+        Type::Float => constant("FLOAT"),
+        Type::Pointer => constant("ANY_POINTER"),
+        Type::String => constant("STR"),
+        Type::Bytes => constant("BYTES"),
+        Type::DateTimeNaive => constant("DATE_TIME_NAIVE"),
+        Type::DateTimeUtc => constant("DATE_TIME_UTC"),
+        Type::Duration => constant("DURATION"),
+        Type::Json => constant("JSON"),
+        Type::PyObjectWrapper => constant("ANY_PY_OBJECT_WRAPPER"),
+        Type::Optional(wrapped) => {
+            dtype.call_method1("Optional", (engine_type_to_dtype(dtype, wrapped)?,))
+        }
+        Type::List(wrapped) => dtype.call_method1("List", (engine_type_to_dtype(dtype, wrapped)?,)),
+        Type::Future(wrapped) => {
+            dtype.call_method1("Future", (engine_type_to_dtype(dtype, wrapped)?,))
+        }
+        Type::Array(n_dim, wrapped) => {
+            dtype.call_method1("Array", (*n_dim, engine_type_to_dtype(dtype, wrapped)?))
+        }
+        Type::Tuple(elements) => {
+            let elements = elements
+                .iter()
+                .map(|element| engine_type_to_dtype(dtype, element))
+                .collect::<PyResult<Vec<_>>>()?;
+            dtype.call_method1("Tuple", PyTuple::new(dtype.py(), elements)?)
+        }
+    }
+}
 
+/// Builds a `pw.Schema` class out of the columns a storage-specific
+/// `explore_schema` routine deduced. This is the storage-agnostic part of
+/// the deduction: the type conversion, and the preflight checks, which
+/// concern the names Pathway can't use as columns rather than any source.
+fn schema_from_explored_fields(
+    py: Python<'_>,
+    fields: Vec<ExploredField>,
+    source_description: &str,
+) -> PyResult<Py<PyAny>> {
+    if fields.is_empty() {
+        return Err(PyValueError::new_err(format!(
+            "The deduced schema of {source_description} has no columns. Pass an explicit \
+             schema instead."
+        )));
+    }
+    let dtype = py.import("pathway.internals.dtype")?;
+    let keyword = py.import("keyword")?;
+    let json = py.import("json")?;
+    let columns = PyDict::new(py);
+    for field in fields {
+        let name = field.name.as_str();
+        // `_metadata` is claimed by the metadata machinery. A column named
+        // `id` is accepted, as in an explicit schema: it is the usual name of
+        // a primary key column, and only the `table.id` shorthand refers to
+        // the row key instead of it.
+        if name == METADATA_FIELD_NAME {
+            return Err(PyValueError::new_err(format!(
+                "The deduced schema of {source_description} contains the column {name:?}, \
+                 which is a reserved Pathway column name. Pass an explicit schema that omits \
+                 this column."
+            )));
+        }
+        let is_identifier: bool = PyString::new(py, name)
+            .call_method0("isidentifier")?
+            .extract()?;
+        let is_keyword: bool = keyword.call_method1("iskeyword", (name,))?.extract()?;
+        if !is_identifier || is_keyword {
+            return Err(PyValueError::new_err(format!(
+                "The deduced schema of {source_description} contains the column {name:?}, \
+                 which is not usable as a Pathway column name. Pass an explicit schema \
+                 instead."
+            )));
+        }
+        if columns.contains(name)? {
+            return Err(PyValueError::new_err(format!(
+                "The deduced schema of {source_description} contains the column {name:?} \
+                 more than once. Pass an explicit schema instead."
+            )));
+        }
+        let entry = PyDict::new(py);
+        entry.set_item("dtype", engine_type_to_dtype(&dtype, &field.type_)?)?;
+        if field.primary_key {
+            entry.set_item("primary_key", true)?;
+        }
+        // A defined default may legitimately be `None` (e.g. an optional
+        // Avro field with "default": null), so only its absence omits it.
+        if let Some(default) = field.default {
+            entry.set_item("default_value", default)?;
+        }
+        if let Some(doc) = field.doc.filter(|doc| !doc.is_empty()) {
+            entry.set_item("description", doc)?;
+        }
+        if let Some(json_schema) = field.json_schema {
+            let json_schema =
+                serde_json::to_string(&json_schema).expect("JSON schema metadata is serializable");
+            entry.set_item("_json_schema", json.call_method1("loads", (json_schema,))?)?;
+        }
+        columns.set_item(name, entry)?;
+    }
+    let schema = py
+        .import("pathway.internals.schema")?
+        .call_method1("schema_from_dict", (columns,))?;
+    Ok(schema.unbind())
+}
+
+impl DataStorage {
+    fn mssql_config(&self) -> PyResult<tiberius::Config> {
+        mssql::config_from_connection_string(self.connection_string()?)
+            .map_err(|e| PyValueError::new_err(format!("Invalid MSSQL connection string: {e}")))
+    }
+
+    /// What the Iceberg schema deduction needs: a runtime, the catalog
+    /// client, and the namespace of the table.
+    fn iceberg_exploration_context(
+        &self,
+    ) -> PyResult<(TokioRuntime, Box<dyn IcebergCatalog>, Vec<String>)> {
+        let namespace = self
+            .namespace
+            .clone()
+            .ok_or_else(|| PyValueError::new_err("Namespace must be specified"))?;
+        let runtime = create_async_tokio_runtime()
+            .map_err(|e| PyRuntimeError::new_err(format!("Failed to create async runtime: {e}")))?;
+        let catalog = self.create_iceberg_catalog(&runtime)?;
+        Ok((runtime, catalog, namespace))
+    }
+
+    /// What the Elasticsearch schema deduction needs: the client, the index
+    /// name, and the names of the timestamp and id polling fields.
+    fn elasticsearch_exploration_context(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<(Elasticsearch, String, String, String)> {
+        let params_py: &Py<_> = self
+            .elasticsearch_params
+            .as_ref()
+            .ok_or_else(|| {
+                PyValueError::new_err(
+                    "For elasticsearch input, elasticsearch_params section must be specified",
+                )
+            })?
+            .borrow();
+        let params = params_py.get();
+        let reader_params_py: &Py<_> = self
+            .elasticsearch_reader_params
+            .as_ref()
+            .ok_or_else(|| {
+                PyValueError::new_err(
+                    "For elasticsearch input, elasticsearch_reader_params section must be specified",
+                )
+            })?
+            .borrow();
+        let reader_params = reader_params_py.get();
+        Ok((
+            params.client(py)?,
+            params.index_name.clone(),
+            reader_params.timestamp_field.clone(),
+            reader_params.id_field.clone(),
+        ))
+    }
+}
+
+/// The generic entry point of schema deduction: dispatches to the
+/// `explore_schema` routine of the storage the `DataStorage` describes,
+/// which maps the source's own types to the engine ones, and returns the
+/// resulting `pw.Schema` class. Adding the deduction to a storage means
+/// adding a branch here and the routine in the storage's own module.
+///
 /// `format` is the payload format of the connector performing the deduction
 /// (e.g. "avro" or "json" for the message queues): a storage whose schema
 /// registry types the topics can reject a mismatch up front, instead of the
-/// pipeline failing on every message at runtime.
+/// pipeline failing on every message at runtime. `source_description` names
+/// the source in the error messages, e.g. "the PostgreSQL table public.users".
 #[pyfunction]
-#[pyo3(signature = (data_storage, format = None))]
+#[pyo3(signature = (data_storage, *, source_description, format = None))]
 fn explore_schema(
+    py: Python<'_>,
     data_storage: PyRef<DataStorage>,
+    source_description: &str,
     format: Option<String>,
-) -> PyResult<Vec<ExploredColumn>> {
+) -> PyResult<Py<PyAny>> {
+    let deduction_error = |e: &dyn std::fmt::Display| {
+        PyValueError::new_err(format!(
+            "Failed to deduce the schema of {source_description}: {e}"
+        ))
+    };
     let fields = match data_storage.storage_type.as_ref() {
         "pulsar" => {
             let topic = data_storage.message_queue_fixed_topic()?;
@@ -9649,11 +9954,83 @@ fn explore_schema(
                 &topic,
                 format.as_deref(),
             )
-            .map_err(|e| {
-                PyValueError::new_err(format!(
-                    "Failed to deduce the schema of the Pulsar topic {topic:?}: {e}"
-                ))
-            })?
+            .map_err(|e| deduction_error(&e))?
+        }
+        "postgres" => {
+            let connection_string = data_storage.connection_string()?;
+            let tls = data_storage.tls_settings.clone().unwrap_or_default();
+            let schema_name = data_storage.schema_name()?;
+            let table_name = data_storage.table_name()?;
+            py.detach(|| {
+                let mut client =
+                    create_psql_client(connection_string, tls.mode, tls.root_cert_path)
+                        .map_err(|e| e.to_string())?;
+                crate::connectors::data_storage::postgres::explore_schema(
+                    &mut client,
+                    schema_name,
+                    table_name,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .map_err(|e| deduction_error(&e))?
+        }
+        "mysql" => {
+            let opts = MysqlOpts::from_url(data_storage.connection_string()?).map_err(|e| {
+                PyValueError::new_err(format!("Invalid MySQL connection string: {e}"))
+            })?;
+            let table_name = data_storage.table_name()?;
+            py.detach(|| crate::connectors::data_storage::mysql::explore_schema(opts, table_name))
+                .map_err(|e| deduction_error(&e))?
+        }
+        "deltalake" => {
+            let path = data_storage.path()?;
+            let storage_options = data_storage.delta_storage_options()?;
+            py.detach(|| {
+                crate::connectors::data_storage::data_lake::delta::explore_schema(
+                    path,
+                    &storage_options,
+                )
+            })
+            .map_err(|e| deduction_error(&e))?
+        }
+        "mssql" => {
+            let config = data_storage.mssql_config()?;
+            let schema_name = data_storage.schema_name()?;
+            let table_name = data_storage.table_name()?;
+            py.detach(|| mssql::explore_schema(&config, schema_name, table_name))
+                .map_err(|e| deduction_error(&e))?
+        }
+        "iceberg" => {
+            let (runtime, catalog, namespace) = data_storage.iceberg_exploration_context()?;
+            let table_name = data_storage.table_name()?;
+            py.detach(|| {
+                crate::connectors::data_storage::data_lake::iceberg::explore_schema(
+                    &runtime,
+                    catalog.as_ref(),
+                    &namespace,
+                    table_name,
+                )
+            })
+            .map_err(|e| deduction_error(&e))?
+        }
+        "sqlite" => {
+            let path = data_storage.path()?;
+            let table_name = data_storage.table_name()?;
+            py.detach(|| crate::connectors::data_storage::sqlite::explore_schema(path, table_name))
+                .map_err(|e| deduction_error(&e))?
+        }
+        "elasticsearch" => {
+            let (client, index_name, timestamp_field, id_field) =
+                data_storage.elasticsearch_exploration_context(py)?;
+            py.detach(|| {
+                crate::connectors::data_storage::elasticsearch::explore_schema(
+                    &client,
+                    &index_name,
+                    &timestamp_field,
+                    &id_field,
+                )
+            })
+            .map_err(|e| deduction_error(&e))?
         }
         other => {
             return Err(PyValueError::new_err(format!(
@@ -9661,18 +10038,7 @@ fn explore_schema(
             )))
         }
     };
-    Ok(fields
-        .into_iter()
-        .map(|field| {
-            (
-                field.name,
-                crate::connectors::exploration::type_descriptor(&field.type_).to_string(),
-                field.default.is_some(),
-                field.default,
-                field.doc,
-            )
-        })
-        .collect())
+    schema_from_explored_fields(py, fields, source_description)
 }
 
 #[pyfunction]
@@ -9745,6 +10111,8 @@ fn engine(_py: Python<'_>, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PySnapshotEvent>()?;
     m.add_class::<PyConnectorGroupDescriptor>()?;
     m.add_class::<TelemetryConfig>()?;
+    m.add_class::<PyPythonTelemetry>()?;
+    m.add_class::<PyPythonSpan>()?;
     m.add_class::<BackfillingThreshold>()?;
     m.add_class::<PyDeltaOptimizerRule>()?;
     m.add_class::<MqttSettings>()?;
@@ -9777,6 +10145,7 @@ fn engine(_py: Python<'_>, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(explore_schema, m)?)?;
     m.add_function(wrap_pyfunction!(deserialize, m)?)?;
     m.add_function(wrap_pyfunction!(serialize, m)?)?;
+    m.add_function(wrap_pyfunction!(value_to_json, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_aws_credentials, m)?)?;
 
     m.add("MissingValueError", &*MISSING_VALUE_ERROR_TYPE)?;

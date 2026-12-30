@@ -38,6 +38,9 @@ pub trait PosixLikeScanner: Send {
         are_deletions_enabled: bool,
         cached_object_storage: &CachedObjectStorage,
     ) -> Result<Vec<QueuedAction>, ReadError>;
+    /// Attach scanner-specific recovery state to the metadata actually read.
+    fn prepare_metadata_for_cache(&mut self, _path: &[u8], _metadata: &mut FileLikeMetadata) {}
+
     fn has_pending_actions(&self) -> bool;
     fn short_description(&self) -> String;
 

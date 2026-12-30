@@ -1886,3 +1886,55 @@ def test_iterating_an_expression_is_explained():
         list(t.a)
     with pytest.raises(TypeError, match=r"is not iterable"):
         _first, _second = pw.make_tuple(t.a, t.a)
+
+
+def test_with_universe_of_reports_missing_key_once_per_error_row_update():
+    # Key A is missing from the universe at time 2 and its error row is
+    # retracted at time 4. At time 6, A enters the universe and the table at
+    # the same time, so no error row exists for it then and nothing must be
+    # reported, however the updates of that time are split between batches.
+    keys = pw.debug.table_from_markdown(
+        """
+        k  | label | __time__
+        k0 | B     | 4
+        k1 | A     | 6
+        """
+    )
+    universe = pw.debug.table_from_markdown(
+        """
+        label | val | __time__ | __diff__
+        A     | -2  | 2        | 1
+        A     | -2  | 4        | -1
+        A     | 0   | 6        | 1
+        """,
+        id_from=["label"],
+    )
+    counts = keys.groupby(keys.label).reduce(keys.label, c=pw.reducers.count())
+    counts = counts.with_id_from(counts.label)
+    res = counts.with_universe_of(universe).select(c=pw.fill_error(pw.this.c, -1))
+    expected = pw.debug.table_from_markdown(
+        """
+        c
+        1
+        """
+    )
+    line = (
+        "res = counts.with_universe_of(universe).select(c=pw.fill_error(pw.this.c, -1))"
+    )
+    a, b = "^KHNET5GV1SX18ZAAN0HPZMQ3PW", "^FFN4QBS6PH51DN1TRW967NGRY0"
+    expected_errors = T(
+        f"""
+        message | line
+        {_MISSING_OUT.format(k=a)} | {line}
+        {_MISSING_OUT.format(k=a)} | {line}
+        {_MISSING_OUT.format(k=a)} | {line}
+        {_MISSING_IN.format(k=a)} | {line}
+        {_MISSING_OUT.format(k=b)} | {line}
+        """,
+        split_on_whitespace=False,
+    )
+    assert_table_equality_wo_index(
+        (res, global_errors()),
+        (expected, expected_errors),
+        terminate_on_error=False,
+    )

@@ -4,10 +4,13 @@ use std::io::{Error as IoError, ErrorKind};
 use std::time::Duration;
 
 use opendal::layers::RetryLayer;
-use opendal::raw::oio::{Delete, List, Read, Write};
-use opendal::raw::{Access, Accessor, HttpClient, OpDelete, OpList, OpRead, OpWrite};
+use opendal::options::{ListOptions, WriteOptions};
+use opendal::raw::oio::{Delete, List, Read, ReadStream, Write};
+use opendal::raw::{OpDelete, OpList, OpRead, OpWrite, Service};
 use opendal::services::Azblob;
-use opendal::Operator;
+use opendal::{BytesRange, Executor, HttpTransporter, Operator};
+use opendal_executor_tokio::TokioExecutor;
+use opendal_http_transport_reqwest::ReqwestTransport;
 use tokio::runtime::Runtime as TokioRuntime;
 
 use crate::async_runtime::create_async_tokio_runtime;
@@ -21,9 +24,9 @@ const DEFAULT_CONTENT_TYPE: &str = "application/x-binary";
 #[allow(clippy::module_name_repetitions)]
 pub struct AzureKVStorage {
     root_path: String,
-    // Use the raw accessor: Operator normalizes repeated slashes and whitespace,
+    // Use the raw service: Operator normalizes repeated slashes and whitespace,
     // but those characters are significant in existing Azure checkpoint names.
-    store: Accessor,
+    store: Operator,
     runtime: TokioRuntime,
     background_uploader: BackgroundObjectUploader,
 }
@@ -66,8 +69,13 @@ impl AzureKVStorage {
         let upload_object = move |key: String, value: Vec<u8>| {
             let path = format!("{uploader_root_path}{key}");
             uploader_runtime.block_on(async {
-                let options = OpWrite::default().with_content_type(DEFAULT_CONTENT_TYPE);
-                let (_, mut writer) = uploader_store.write(&path, options).await?;
+                let service = uploader_store.service();
+                let options = WriteOptions {
+                    content_type: Some(DEFAULT_CONTENT_TYPE.to_owned()),
+                    ..Default::default()
+                };
+                let (options, _) = OpWrite::from_options(&service.capability(), options)?;
+                let mut writer = service.write(uploader_store.context(), &path, options)?;
                 writer.write(value.into()).await?;
                 writer.close().await?;
                 Ok(())
@@ -86,7 +94,7 @@ impl AzureKVStorage {
         account: &str,
         container: &str,
         account_key: &str,
-    ) -> Result<Accessor, opendal::Error> {
+    ) -> Result<Operator, opendal::Error> {
         let http_client = reqwest::Client::builder()
             .tls_backend_rustls()
             .timeout(Duration::from_secs(60))
@@ -103,19 +111,18 @@ impl AzureKVStorage {
             .container(container)
             .account_name(account)
             .account_key(account_key);
-        let store = Operator::new(builder)?
-            .layer(
-                RetryLayer::new()
-                    .with_min_delay(Duration::from_millis(200))
-                    .with_max_times(8)
-                    .with_jitter(),
-            )
-            .finish()
-            .into_inner();
-        store
-            .info()
-            .update_http_client(|_| HttpClient::with(http_client));
-        Ok(store)
+        let store = Operator::new(builder)?.layer(
+            RetryLayer::new()
+                .with_min_delay(Duration::from_millis(200))
+                .with_max_times(8)
+                .with_jitter(),
+        );
+        let transport = HttpTransporter::new(ReqwestTransport::new(http_client));
+        let context = store
+            .base_context()
+            .with_http_transport(transport)
+            .with_executor(Executor::with(TokioExecutor::default()));
+        Ok(store.with_context(context))
     }
 }
 
@@ -124,10 +131,15 @@ impl PersistenceBackend for AzureKVStorage {
         self.runtime.block_on(async {
             let mut result = Vec::new();
             // The lister follows continuation tokens until every page is read.
-            let (_, mut blobs) = self
-                .store
-                .list(&self.root_path, OpList::default().with_recursive(true))
-                .await?;
+            let service = self.store.service();
+            let options = OpList::from_options(
+                &service.capability(),
+                ListOptions {
+                    recursive: true,
+                    ..Default::default()
+                },
+            )?;
+            let mut blobs = service.list(self.store.context(), &self.root_path, options)?;
             while let Some(blob) = blobs.next().await? {
                 let key = blob.path().strip_prefix(&self.root_path).ok_or_else(|| {
                     IoError::new(
@@ -144,8 +156,12 @@ impl PersistenceBackend for AzureKVStorage {
     fn get_value(&self, key: &str) -> Result<Vec<u8>, Error> {
         let path = format!("{}{key}", self.root_path);
         self.runtime.block_on(async {
-            let (_, mut reader) = self.store.read(&path, OpRead::default()).await?;
-            Ok(reader.read_all().await?.to_vec())
+            let reader =
+                self.store
+                    .service()
+                    .read(self.store.context(), &path, OpRead::default())?;
+            let (_, mut stream) = reader.open(BytesRange::default()).await?;
+            Ok(stream.read_all().await?.to_vec())
         })
     }
 
@@ -157,7 +173,7 @@ impl PersistenceBackend for AzureKVStorage {
     fn remove_key(&self, key: &str) -> Result<(), Error> {
         let path = format!("{}{key}", self.root_path);
         self.runtime.block_on(async {
-            let (_, mut deleter) = self.store.delete().await?;
+            let mut deleter = self.store.service().delete(self.store.context())?;
             deleter.delete(&path, OpDelete::default()).await?;
             deleter.close().await?;
             Ok(())

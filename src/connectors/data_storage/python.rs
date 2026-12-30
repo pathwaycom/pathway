@@ -1,11 +1,11 @@
 // Copyright © 2026 Pathway
 
 use pyo3::exceptions::PyValueError;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyString};
 use std::any::type_name;
 use std::borrow::Borrow;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use log::warn;
@@ -22,47 +22,84 @@ use crate::python_api::PythonSubject;
 
 use super::{
     CommitPossibility, ConversionError, DataEventType, PythonConnectorEventType, ReadError,
-    ReadResult, Reader, ReaderBuilder, ReaderContext, SpecialEvent, StorageType, ValuesMap,
+    ReadResult, Reader, ReaderBuilder, ReaderContext, SpecialEvent, StopSignal, StorageType,
+    ValuesMap,
 };
 use pyo3::prelude::*;
 
 pub struct PythonReaderBuilder {
     subject: Py<PythonSubject>,
     schema: HashMap<String, Type>,
+    formatted_fields: HashSet<String>,
+    stop: StopSignal,
 }
 
 pub struct PythonReader {
     subject: Py<PythonSubject>,
     schema: HashMap<String, Type>,
+    /// Fields with a date-time format: their strings are passed on as they
+    /// are, to be parsed with the format.
+    formatted_fields: HashSet<String>,
     total_entries_read: u64,
     current_external_offset: Arc<[u8]>,
     is_initialized: bool,
     is_finished: bool,
+    stop: StopSignal,
 
     #[allow(unused)]
     python_thread_state: PythonThreadState,
 }
 
 impl PythonReaderBuilder {
-    pub fn new(subject: Py<PythonSubject>, schema: HashMap<String, Type>) -> Self {
-        Self { subject, schema }
+    pub fn new(
+        subject: Py<PythonSubject>,
+        schema: HashMap<String, Type>,
+        formatted_fields: HashSet<String>,
+    ) -> Self {
+        let stop = StopSignal::new();
+        // A subject waiting in its `read` is woken by `_interrupt_read`.
+        let interrupt_read = Python::attach(|py| subject.borrow(py).interrupt_read.clone_ref(py));
+        stop.on_stop(move || {
+            Python::attach(|py| {
+                if let Err(e) = interrupt_read.call0(py) {
+                    warn!("Failed to interrupt the Python connector: {e}");
+                }
+            });
+        });
+        Self {
+            subject,
+            schema,
+            formatted_fields,
+            stop,
+        }
     }
 }
 
 impl ReaderBuilder for PythonReaderBuilder {
     fn build(self: Box<Self>) -> Result<Box<dyn Reader>, ReadError> {
         let python_thread_state = PythonThreadState::new();
-        let Self { subject, schema } = *self;
+        let Self {
+            subject,
+            schema,
+            formatted_fields,
+            stop,
+        } = *self;
 
         Ok(Box::new(PythonReader {
             subject,
             schema,
+            formatted_fields,
             python_thread_state,
             total_entries_read: 0,
             is_initialized: false,
             is_finished: false,
+            stop,
             current_external_offset: vec![].into(),
         }))
+    }
+
+    fn stop_signal(&self) -> Option<StopSignal> {
+        Some(self.stop.clone())
     }
 
     fn short_description(&self) -> Cow<'static, str> {
@@ -151,6 +188,11 @@ impl Reader for PythonReader {
     }
 
     fn read(&mut self) -> Result<ReadResult, ReadError> {
+        // A stopped reader doesn't finish the subject: `end` would wait for
+        // its `run`, which may never return.
+        if self.stop.is_stopped() {
+            return Ok(ReadResult::Finished);
+        }
         if !self.is_initialized {
             Python::attach(|py| self.subject.borrow(py).start.call0(py))?;
             self.is_initialized = true;
@@ -160,17 +202,16 @@ impl Reader for PythonReader {
         }
 
         Python::attach(|py| {
+            let event = self.subject.borrow(py).read.call0(py)?;
+            if event.is_none(py) {
+                // `_interrupt_read` woke us up, see `PythonReaderBuilder::new`.
+                return Ok(ReadResult::Finished);
+            }
             let (py_event, key, objects): (
                 PythonConnectorEventType,
                 Option<Value>,
                 HashMap<String, Py<PyAny>>,
-            ) = self
-                .subject
-                .borrow(py)
-                .read
-                .call0(py)?
-                .extract(py)
-                .map_err(ReadError::Py)?;
+            ) = event.extract(py).map_err(ReadError::Py)?;
 
             let event = match py_event {
                 PythonConnectorEventType::Insert => DataEventType::Insert,
@@ -197,9 +238,16 @@ impl Reader for PythonReader {
             let mut values = HashMap::with_capacity(objects.len());
             for (name, ob) in objects {
                 let dtype = self.schema.get(&name).unwrap_or(&Type::Any); // Any for special values
-                let value = extract_value(ob.bind(py), dtype).map_err(|err| {
+                let ob = ob.bind(py);
+                if self.formatted_fields.contains(&name) {
+                    if let Ok(raw_value) = ob.cast::<PyString>() {
+                        values.insert(name, Ok(Value::from(raw_value.to_str()?)));
+                        continue;
+                    }
+                }
+                let value = extract_value(ob, dtype).map_err(|err| {
                     Box::new(Self::conversion_error(
-                        ob.bind(py),
+                        ob,
                         name.clone(),
                         dtype.clone(),
                         &err,

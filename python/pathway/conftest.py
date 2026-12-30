@@ -15,7 +15,6 @@ from pathway.tests.utils import (
     AIRBYTE_FAKER_CONNECTION_REL_PATH,
     SerializationTestHelper,
     make_port_fixture,
-    only_with_license_key,
 )
 
 
@@ -54,9 +53,10 @@ def local_pathway_config(environment_variables):
 
 
 @pytest.fixture
-@only_with_license_key
 def requires_license() -> None:
     """Require a configured license key for a test or doctest."""
+    if not config.get_pathway_config().license_key:
+        pytest.skip("requires a Pathway license key")
 
 
 environment_stash_key = pytest.StashKey[dict[str, str]]()

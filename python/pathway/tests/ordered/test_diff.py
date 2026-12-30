@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from pathway.tests.utils import T, assert_table_equality_wo_index
+import pathway as pw
+from pathway.tests.utils import (
+    T,
+    assert_stream_equality_wo_index,
+    assert_table_equality_wo_index,
+)
 
 
 def test_diff_single_column():
@@ -108,3 +113,53 @@ def test_diff_instance():
     )
 
     assert_table_equality_wo_index(res, expected)
+
+
+def test_diff_on_table_with_primary_key():
+    t = pw.debug.table_from_markdown(
+        """
+        k | t | v
+        1 | 1 | 1
+        2 | 2 | 3
+        3 | 3 | 7
+        """,
+        id_from=["k"],
+    )
+    res = t.select(t.k, diff_v=t.diff(t.t, t.v).diff_v)
+
+    expected = T(
+        """
+        k | diff_v
+        1 |
+        2 | 2
+        3 | 4
+        """
+    )
+
+    assert_table_equality_wo_index(res, expected)
+
+
+def test_diff_on_table_with_primary_key_stream():
+    t = pw.debug.table_from_markdown(
+        """
+        k | t | v | __time__
+        1 | 1 | 1 |     2
+        3 | 3 | 7 |     2
+        2 | 2 | 3 |     4
+        """,
+        id_from=["k"],
+    )
+    res = t.select(t.k, diff_v=t.diff(t.t, t.v).diff_v)
+
+    expected = T(
+        """
+        k | diff_v | __time__ | __diff__
+        1 |        |     2    |     1
+        3 |   6    |     2    |     1
+        3 |   6    |     4    |    -1
+        3 |   4    |     4    |     1
+        2 |   2    |     4    |     1
+        """
+    )
+
+    assert_stream_equality_wo_index(res, expected)

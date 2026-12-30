@@ -55,6 +55,9 @@ pub enum OffsetKey {
     Mysql,
     ElasticSearch,
     Pulsar(PulsarOffsetKey),
+    // Appended last: snapshots serialize the variants by index (see the note
+    // on `OffsetValue`).
+    Postgres,
 }
 
 impl HashInto for OffsetKey {
@@ -77,7 +80,8 @@ impl HashInto for OffsetKey {
             | OffsetKey::MongoDb
             | OffsetKey::Mssql
             | OffsetKey::Mysql
-            | OffsetKey::ElasticSearch => {}
+            | OffsetKey::ElasticSearch
+            | OffsetKey::Postgres => {}
         }
     }
 }
@@ -167,6 +171,20 @@ pub enum OffsetValue {
     // the middle shifts the tags of every variant after it and corrupts the
     // recovery of older persisted pipelines.
     Pulsar(PulsarOffsetValue),
+    /// A position in the `PostgreSQL` write-ahead log, used by the streaming
+    /// reader that consumes a replication slot it doesn't own.
+    ///
+    /// * `lsn` — the LSN to resume streaming from: every transaction whose
+    ///   commit record lies below it has been delivered, and none at or past
+    ///   it. This is the value `PostgreSQL` takes as the start of
+    ///   `START_REPLICATION` and as the slot's confirmed position.
+    /// * `entries_read` — the number of rows delivered so far. It makes the
+    ///   offsets of the rows of one transaction (which share the LSN) distinct,
+    ///   as row keys of tables without a primary key are derived from it.
+    PostgresWalPosition {
+        lsn: u64,
+        entries_read: u64,
+    },
 }
 
 /// The progress value of a Pulsar offset. Each variant pairs with the
@@ -292,6 +310,10 @@ impl HashInto for OffsetValue {
                 ..
             } => {
                 watermark.hash_into(hasher);
+                entries_read.hash_into(hasher);
+            }
+            OffsetValue::PostgresWalPosition { lsn, entries_read } => {
+                lsn.hash_into(hasher);
                 entries_read.hash_into(hasher);
             }
             OffsetValue::Empty => {}

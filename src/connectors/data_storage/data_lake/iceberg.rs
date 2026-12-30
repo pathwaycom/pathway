@@ -35,14 +35,16 @@ use tokio::runtime::Runtime as TokioRuntime;
 use uuid::Uuid;
 
 use super::{
-    columns_into_pathway_values, LakeBatchWriter, LakeWriterSettings, SPECIAL_OUTPUT_FIELDS,
+    columns_into_pathway_values_with_schema, explored_field_from_pathway_metadata,
+    nested::NestedSchemas, LakeBatchWriter, LakeWriterSettings, SPECIAL_OUTPUT_FIELDS,
 };
 use crate::connectors::data_format::{
     NDARRAY_ELEMENTS_FIELD_NAME, NDARRAY_SHAPE_FIELD_NAME, NDARRAY_SINGLE_ELEMENT_FIELD_NAME,
 };
 use crate::connectors::data_storage::data_lake::buffering::PayloadType;
 use crate::connectors::data_storage::data_lake::MetadataPerColumn;
-use crate::connectors::data_storage::{CommitPossibility, ConnectorMode};
+use crate::connectors::data_storage::{CommitPossibility, ConnectorMode, StopSignal};
+use crate::connectors::exploration::ExploredField;
 use crate::connectors::metadata::IcebergMetadata;
 use crate::connectors::{
     DataEventType, OffsetKey, OffsetValue, ReadError, ReadResult, Reader, ReaderContext,
@@ -66,6 +68,18 @@ pub enum IcebergError {
     /// An error surfaced by iceberg-rust itself (catalog, IO, parquet writer, etc.).
     #[error(transparent)]
     Library(#[from] iceberg::Error),
+
+    // ---- Schema deduction ----
+    #[error(
+        "column '{column}' has the iceberg type {iceberg_type}, which the reader cannot deduce a Pathway type for; pass an explicit schema that omits this column"
+    )]
+    UndeducibleColumnType {
+        column: String,
+        iceberg_type: String,
+    },
+
+    #[error("{0}")]
+    InvalidPathwayMetadata(String),
 
     // ---- Reader schema preflight ----
     #[error(
@@ -188,7 +202,15 @@ pub struct IcebergTableParams {
     /// narrower / encoded differently (`int`, `float`, `decimal`, `uuid`,
     /// `fixed(N)`).
     user_pathway_types: HashMap<String, Type>,
+    /// The table properties holding the full Pathway definition of each
+    /// column, stored when the writer creates the table, so that
+    /// `explore_schema` can read the schema back as it was written.
+    pathway_column_properties: HashMap<String, String>,
 }
+
+/// The prefix of the table properties under which the Pathway writer stores
+/// the definition of each column, followed by the column name.
+const PATHWAY_COLUMN_PROPERTY_PREFIX: &str = "pathway.column.metadata.";
 
 impl IcebergTableParams {
     pub fn new(
@@ -207,12 +229,23 @@ impl IcebergTableParams {
             .iter()
             .map(|f| (f.name.clone(), f.type_.clone()))
             .collect();
+        let pathway_column_properties = fields
+            .iter()
+            .filter_map(|f| {
+                let metadata = f.metadata.clone()?;
+                Some((
+                    format!("{PATHWAY_COLUMN_PROPERTY_PREFIX}{}", f.name),
+                    metadata,
+                ))
+            })
+            .collect();
         Ok(Self {
             name,
             schema,
             metadata_per_column,
             timestamp_unit,
             user_pathway_types,
+            pathway_column_properties,
         })
     }
 
@@ -231,12 +264,11 @@ impl IcebergTableParams {
             if let Ok(t) = catalog.load_table(&table_ident).await {
                 Ok(t)
             } else {
+                let mut properties = self.pathway_column_properties.clone();
+                properties.insert("author".to_string(), "pathway".to_string());
                 let creation_builder = TableCreation::builder()
                     .name(self.name.clone())
-                    .properties(HashMap::from([(
-                        "author".to_string(),
-                        "pathway".to_string(),
-                    )]))
+                    .properties(properties)
                     .schema(self.schema.clone());
 
                 let creation = creation_builder.build();
@@ -1047,6 +1079,7 @@ pub struct IcebergReader {
     catalog: Box<dyn IcebergCatalog>,
     table_ident: TableIdent,
     column_types: HashMap<String, Type>,
+    nested_schemas: NestedSchemas,
     streaming_mode: ConnectorMode,
 
     runtime: TokioRuntime,
@@ -1054,6 +1087,111 @@ pub struct IcebergReader {
     current_snapshot_id: Option<IcebergSnapshotId>,
     diff_queue: VecDeque<ReadResult>,
     is_initialized: bool,
+    stop: StopSignal,
+}
+
+/// The Pathway type the reader produces for an iceberg column, following
+/// the read-side type conversion table. Native nested containers other than
+/// lists (structs and maps) are read as `pw.Json`. `None` for a type the
+/// reader has no mapping for.
+fn deduced_column_type(iceberg_type: &IcebergType) -> Option<Type> {
+    use iceberg::spec::PrimitiveType as P;
+    let type_ = match iceberg_type {
+        IcebergType::Primitive(primitive) => match primitive {
+            P::Boolean => Type::Bool,
+            P::Int | P::Long => Type::Int,
+            P::Float | P::Double | P::Decimal { .. } => Type::Float,
+            P::Date | P::Timestamp | P::TimestampNs => Type::DateTimeNaive,
+            P::Timestamptz | P::TimestamptzNs => Type::DateTimeUtc,
+            P::Time => Type::Duration,
+            P::String | P::Uuid => Type::String,
+            P::Binary | P::Fixed(_) => Type::Bytes,
+        },
+        IcebergType::List(list) => {
+            let element = deduced_column_type(&list.element_field.field_type)?;
+            Type::List(if list.element_field.required {
+                element.into()
+            } else {
+                Type::Optional(element.into()).into()
+            })
+        }
+        IcebergType::Struct(_) => Type::Json,
+        // The reader converts a map into a JSON object, so its keys must be
+        // strings.
+        IcebergType::Map(map)
+            if matches!(
+                map.key_field.field_type.as_ref(),
+                IcebergType::Primitive(P::String)
+            ) =>
+        {
+            Type::Json
+        }
+        IcebergType::Map(_) => return None,
+    };
+    Some(type_)
+}
+
+/// Deduces the columns of an iceberg table: the Iceberg half of
+/// `schema=None` in `pw.io.iceberg.read`. A table created by the Pathway
+/// writer carries the full definition of every column in its properties,
+/// which is read back as is; the service columns (`time`, `diff`) have none
+/// and are skipped. The columns of any other table are deduced from their
+/// iceberg types: optional fields become optional columns, the identifier
+/// fields of the schema become the primary key, and the field docs become
+/// the column descriptions.
+pub fn explore_schema(
+    runtime: &TokioRuntime,
+    catalog: &dyn IcebergCatalog,
+    namespace: &[String],
+    table_name: &str,
+) -> Result<Vec<ExploredField>, ReadError> {
+    let namespace = NamespaceIdent::from_strs(namespace).map_err(IcebergError::from)?;
+    let table_ident = TableIdent::new(namespace, table_name.to_string());
+    let table = runtime
+        .block_on(async { catalog.load_table(&table_ident).await })
+        .map_err(IcebergError::from)?;
+    let metadata = table.metadata();
+    let schema = metadata.current_schema();
+    let properties = metadata.properties();
+    let pathway_fields: Vec<ExploredField> = schema
+        .as_struct()
+        .fields()
+        .iter()
+        .filter_map(|field| {
+            let definition =
+                properties.get(&format!("{PATHWAY_COLUMN_PROPERTY_PREFIX}{}", field.name))?;
+            Some(
+                explored_field_from_pathway_metadata(&field.name, definition)
+                    .map_err(|e| ReadError::from(IcebergError::InvalidPathwayMetadata(e))),
+            )
+        })
+        .collect::<Result<_, _>>()?;
+    if !pathway_fields.is_empty() {
+        return Ok(pathway_fields);
+    }
+    let identifier_field_ids: HashSet<i32> = schema.identifier_field_ids().collect();
+    schema
+        .as_struct()
+        .fields()
+        .iter()
+        .map(|field| {
+            let type_ = deduced_column_type(&field.field_type).ok_or_else(|| {
+                IcebergError::UndeducibleColumnType {
+                    column: field.name.clone(),
+                    iceberg_type: field.field_type.to_string(),
+                }
+            })?;
+            let type_ = if field.required {
+                type_
+            } else {
+                Type::Optional(type_.into())
+            };
+            let mut explored = ExploredField::new(field.name.clone(), type_);
+            explored.primary_key = identifier_field_ids.contains(&field.id);
+            explored.doc.clone_from(&field.doc);
+            Ok(explored)
+        })
+        .collect()
 }
 
 const ICEBERG_SLEEP_BETWEEN_SNAPSHOT_CHECKS: Duration = Duration::from_millis(100);
@@ -1065,6 +1203,7 @@ impl IcebergReader {
         namespace: &[String],
         table_params: &IcebergTableParams,
         column_types: HashMap<String, Type>,
+        nested_schemas: NestedSchemas,
         streaming_mode: ConnectorMode,
     ) -> Result<Self, ReadError> {
         let namespace = ensure_namespace(&runtime, catalog.as_ref(), namespace)?;
@@ -1108,7 +1247,14 @@ impl IcebergReader {
             let Some(user_type) = column_types.get(&field.name) else {
                 continue;
             };
-            if !iceberg_to_pathway_compatible(&field.field_type, user_type.unoptionalize()) {
+            let native_nested = user_type.unoptionalize() == &Type::Json
+                && matches!(
+                    field.field_type.as_ref(),
+                    IcebergType::Struct(_) | IcebergType::Map(_) | IcebergType::List(_)
+                );
+            if !native_nested
+                && !iceberg_to_pathway_compatible(&field.field_type, user_type.unoptionalize())
+            {
                 return Err(IcebergError::ReadColumnTypeMismatch {
                     column: field.name.clone(),
                     pathway_type: format!("{user_type}"),
@@ -1172,6 +1318,7 @@ impl IcebergReader {
             catalog,
             table_ident,
             column_types,
+            nested_schemas,
             streaming_mode,
 
             runtime,
@@ -1179,10 +1326,13 @@ impl IcebergReader {
             current_snapshot_id: None,
             diff_queue: VecDeque::new(),
             is_initialized: false,
+            stop: StopSignal::new(),
         })
     }
 
+    /// Returns with an empty queue if the reader is stopped while waiting.
     fn wait_for_snapshot_update(&mut self, should_block: bool) -> Result<(), ReadError> {
+        let stop = self.stop.clone();
         self.runtime.block_on(async {
             while self.diff_queue.is_empty() {
                 // Catalog calls go over the network for every poll. A
@@ -1209,7 +1359,13 @@ impl IcebergReader {
                     // (single-threaded, currently private) tokio runtime for
                     // the full poll interval, which would silently stall any
                     // co-tenant task if the runtime were ever shared.
-                    tokio::time::sleep(ICEBERG_SLEEP_BETWEEN_SNAPSHOT_CHECKS).await;
+                    if stop
+                        .until_stopped(tokio::time::sleep(ICEBERG_SLEEP_BETWEEN_SNAPSHOT_CHECKS))
+                        .await
+                        .is_none()
+                    {
+                        return Ok(());
+                    }
                     continue;
                 }
 
@@ -1256,6 +1412,7 @@ impl IcebergReader {
                 let diffs = Self::create_version_diffs(
                     &table,
                     &self.column_types,
+                    &self.nested_schemas,
                     insertion_tasks,
                     DataEventType::Insert,
                     available_snapshot_id.unwrap(),
@@ -1268,6 +1425,7 @@ impl IcebergReader {
                 let diffs = Self::create_version_diffs(
                     &table,
                     &self.column_types,
+                    &self.nested_schemas,
                     deletion_tasks,
                     DataEventType::Delete,
                     available_snapshot_id.unwrap(),
@@ -1309,6 +1467,7 @@ impl IcebergReader {
     async fn create_version_diffs(
         table: &IcebergTable,
         column_types: &HashMap<String, Type>,
+        nested_schemas: &NestedSchemas,
         difference_tasks: Vec<FileScanTask>,
         event_type: DataEventType,
         snapshot_id: IcebergSnapshotId,
@@ -1325,7 +1484,8 @@ impl IcebergReader {
             .await?;
         let mut result = Vec::new();
         for entry in entries {
-            let converted_values = columns_into_pathway_values(&entry, column_types);
+            let converted_values =
+                columns_into_pathway_values_with_schema(&entry, column_types, nested_schemas);
             for values_map in converted_values {
                 let deferred_read_result = ReadResult::Data(
                     ReaderContext::from_diff(event_type, None, values_map),
@@ -1343,6 +1503,10 @@ impl IcebergReader {
 }
 
 impl Reader for IcebergReader {
+    fn stop_signal(&self) -> Option<StopSignal> {
+        Some(self.stop.clone())
+    }
+
     fn read(&mut self) -> Result<ReadResult, ReadError> {
         loop {
             if let Some(result) = self.diff_queue.pop_front() {
@@ -1352,7 +1516,7 @@ impl Reader for IcebergReader {
             if should_block || !self.is_initialized {
                 self.is_initialized = true;
                 self.wait_for_snapshot_update(should_block)?;
-                if !should_block && self.diff_queue.is_empty() {
+                if self.diff_queue.is_empty() && (!should_block || self.stop.is_stopped()) {
                     return Ok(ReadResult::Finished);
                 }
             } else {

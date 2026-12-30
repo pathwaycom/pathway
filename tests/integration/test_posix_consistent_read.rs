@@ -45,6 +45,9 @@ impl PosixLikeScanner for WritingScanner {
             let mut file = OpenOptions::new().append(true).open(path).unwrap();
             file.write_all(bytes).unwrap();
             file.sync_all().unwrap();
+            // Keep the injected write fresh across the probe's second boundary.
+            file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1))
+                .unwrap();
         }
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.read_object(path)
@@ -57,6 +60,10 @@ impl PosixLikeScanner for WritingScanner {
     ) -> Result<Vec<QueuedAction>, ReadError> {
         self.inner
             .next_scanner_actions(are_deletions_enabled, cached_object_storage)
+    }
+
+    fn prepare_metadata_for_cache(&mut self, path: &[u8], metadata: &mut FileLikeMetadata) {
+        self.inner.prepare_metadata_for_cache(path, metadata);
     }
 
     fn has_pending_actions(&self) -> bool {
@@ -108,8 +115,13 @@ fn reader_over(
 ) -> (PosixLikeReader, Arc<AtomicUsize>) {
     let reads = Arc::new(AtomicUsize::new(0));
     let scanner = WritingScanner {
-        inner: FilesystemScanner::new(dir.path().to_str().unwrap(), "*", ShardSelector::new(0, 1))
-            .unwrap(),
+        inner: FilesystemScanner::new(
+            dir.path().to_str().unwrap(),
+            "*",
+            ShardSelector::new(0, 1),
+            ConnectorMode::Streaming,
+        )
+        .unwrap(),
         pending_writes: pending_writes.into(),
         reads: reads.clone(),
     };
@@ -151,6 +163,7 @@ fn test_file_completed_between_the_scan_and_the_read_is_not_reread() {
     );
 
     // The next scan must not find `a` modified: it only picks up the new file.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
     std::fs::write(dir.path().join("b"), b"two\n").unwrap();
     let events = read_events(&mut reader, 3);
     assert_eq!(
@@ -164,7 +177,7 @@ fn test_file_completed_between_the_scan_and_the_read_is_not_reread() {
             Event::SourceDone,
         ]
     );
-    assert_eq!(reads.load(Ordering::SeqCst), 3);
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
 }
 
 #[test]
@@ -194,6 +207,7 @@ fn test_file_still_changing_after_the_attempts_is_reread_by_the_next_scan() {
 
     // The next scan sees `a` at 6 bytes against the stored 4: the old
     // contents are retracted and the file is read again, now consistently.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
     std::fs::write(dir.path().join("b"), b"x\n").unwrap();
     let events = read_events(&mut reader, 13);
     assert_eq!(
@@ -224,4 +238,64 @@ fn test_file_still_changing_after_the_attempts_is_reread_by_the_next_scan() {
         ]
     );
     assert_eq!(reads.load(Ordering::SeqCst), 5);
+}
+
+#[test]
+fn test_same_second_final_rewrite_after_a_late_read_is_emitted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a");
+    std::fs::write(&path, b"").unwrap();
+    let file = OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10))
+        .unwrap();
+    // The scanner queues the settled empty file; the writer starts only
+    // when the reader executes that queued action.
+    let (mut reader, _) = reader_over(&dir, vec![b"first---\n"]);
+    let events = read_events(&mut reader, 3);
+    assert_eq!(
+        events,
+        vec![
+            Event::Source {
+                name: "a".into(),
+                size: 9
+            },
+            line(DataEventType::Insert, "first---"),
+            Event::SourceDone
+        ]
+    );
+    let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::write(&path, b"lastedit\n").unwrap();
+    file.set_modified(mtime).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let events = read_events(&mut reader, 6);
+    assert_eq!(
+        events,
+        vec![
+            Event::Source {
+                name: "a".into(),
+                size: 9
+            },
+            line(DataEventType::Delete, "first---"),
+            Event::SourceDone,
+            Event::Source {
+                name: "a".into(),
+                size: 9
+            },
+            line(DataEventType::Insert, "lastedit"),
+            Event::SourceDone
+        ]
+    );
+    std::fs::write(dir.path().join("b"), b"sentinel\n").unwrap();
+    let events = read_events(&mut reader, 3);
+    assert_eq!(
+        events,
+        vec![
+            Event::Source {
+                name: "b".into(),
+                size: 9
+            },
+            line(DataEventType::Insert, "sentinel"),
+            Event::SourceDone
+        ]
+    );
 }

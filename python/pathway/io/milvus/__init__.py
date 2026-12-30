@@ -105,19 +105,10 @@ def _connect_with_retry(MilvusClient, uri: str, *, timeout: float = 30.0):
 
 
 def _make_client(MilvusClient, uri: str):
-    """Create a MilvusClient, working around a pymilvus 2.6.x bug.
+    """Create a MilvusClient, retrying connection to a new local server.
 
-    When the URI is a local ``.db`` file, pymilvus starts a milvus-lite
-    server and rewrites the URI to a Unix-domain-socket path
-    (``unix:/path/to/sock``).  In 2.6.x the socket address is stored in
-    ``ConnectionConfig.address`` but is never forwarded to ``GrpcHandler``,
-    so ``GrpcHandler._address`` ends up as an empty string and the
-    connection hangs.  Passing ``address=`` as an explicit keyword argument
-    causes it to flow through ``handler_kwargs`` directly into
-    ``GrpcHandler.__init__``, where ``kwargs.get("address")`` picks it up.
-
-    A freshly started local server may not be accepting connections yet, so the
-    client is created through :func:`_connect_with_retry`.
+    For a local ``.db`` file, start milvus-lite once and reuse its Unix socket
+    address while retrying: the server may not accept connections immediately.
     """
     if uri.endswith(".db"):
         with optional_imports("milvus"):

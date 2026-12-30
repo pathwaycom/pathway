@@ -13,6 +13,8 @@ from pathway.io.gdrive import DEFAULT_MIME_TYPE_MAPPING, GDriveFile, _GDriveClie
 @pytest.fixture
 def client(monkeypatch):
     http = Mock(spec=Http)
+    # An uncredentialed Http.request has no credentials attribute.
+    http.request = Mock(spec=Http.request)
     client = _GDriveClient.__new__(_GDriveClient)
     client.drive = build("drive", "v3", http=http, static_discovery=True)
     client.object_size_limit = None

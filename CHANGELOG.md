@@ -5,9 +5,69 @@ All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
+### Added
+- `pw.column_definition` accepts a `format` parameter for `pw.DateTimeNaive` and `pw.DateTimeUtc` columns: connectors that read CSV or JSON data (such as `pw.io.csv.read`, `pw.io.jsonlines.read`, `pw.io.fs.read` or `pw.io.kafka.read`) parse the column from strings in this format instead of the default `2024-02-29T13:07:03.25` form, and the Python connector accepts strings in this format in addition to `datetime` values. The format uses the directives of `datetime.strptime` (`%a`, `%A`, `%b`, `%B`, `%d`, `%f`, `%G`, `%H`, `%I`, `%j`, `%m`, `%M`, `%p`, `%S`, `%u`, `%U`, `%V`, `%w`, `%W`, `%y`, `%Y`, `%z`, `%%`), and an accepted value is read as the same date and time as `datetime.strptime` reads it. A `pw.DateTimeUtc` column needs a format with `%z`, a `pw.DateTimeNaive` column one without it; invalid formats are rejected when the schema is defined, and connectors that do not read the column from strings (such as SQLite, PostgreSQL, Debezium, Delta Lake or Iceberg) reject a schema with a format.
+- `pw.io.postgres.read` accepts `replication_slot_name`: in `"streaming"` mode, it streams the changes from a logical replication slot you create and manage, instead of a temporary slot of its own. With such a slot the connector supports persistence: a restarted pipeline continues from the persisted position in the write-ahead log instead of reading the whole table again.
+- `pw.io.postgres.read` can deduce the schema of the table: when `schema` is omitted, the columns, their types and nullability, and the primary key are read from the PostgreSQL catalog when the table is constructed. The types follow the type conversion table of the connector, and the deduced schema is logged as a class definition that can be pasted into the code. Persistence and multi-process runs still require an explicit schema.
+- `pw.io.mysql.read` can deduce the schema of the table in the same way: when `schema` is omitted, the columns, their types and nullability, and the primary key are read from `information_schema`. A column of a type the connector cannot read makes the deduction fail.
+- `pw.io.mssql.read` can deduce the schema of the table: when `schema` is omitted, the columns, their types and nullability, and the primary key are read from the SQL Server catalog. A column of a type the connector cannot read, or a table without a primary key, makes the deduction fail.
+- `pw.io.iceberg.read` can deduce the schema of the table: when `schema` is omitted, a table written by `pw.io.iceberg.write` is read back with the schema it was written with, and the columns of any other table are deduced from their Iceberg types, with the identifier fields as the primary key. `pw.io.iceberg.write` stores the schema of the table it creates in the table properties for this purpose.
+- `pw.io.sqlite.read` can deduce the schema of the table: when `schema` is omitted, the column types follow SQLite's type affinity rules for the declared types, columns without `NOT NULL` become optional, and the columns of the primary key are marked as primary keys.
+- `pw.io.elasticsearch.read` can deduce the schema of the index: when `schema` is omitted, every top-level field of the index mapping becomes a column of the matching type; since a document may omit any field, all columns except `timestamp_column` and `id_column` are optional and default to `None`.
+
+### Changed
+- TLS connections may negotiate a different key exchange group because the bundled TLS library has updated its default preferences.
+- **BREAKING**: HTTP responses with gzip headers that set reserved flag bits are now rejected; they were previously accepted. Configure the server to send valid gzip headers.
+- `pw.io.deltalake.read` with `schema` omitted also reads tables that were not written by Pathway: the columns are deduced from their Delta types. Previously such tables required an explicit schema.
+- Minimum dependency versions were raised to include security fixes in the optional LLM dependencies: `litellm` 1.103.11 and `transformers` 4.53.0. Milvus support requires `pymilvus` 2.6.19, which stores negative integer primary keys correctly and connects to port 443 for an HTTPS URI without a port (some earlier 2.6 releases used port 19530).
+- **BREAKING**: The `xpack-llm-docs` extra requires `docling` 2.159.2 and `docling-core` 2.98.0 (previously below 2.67 and 2.58), which include security fixes. `DoclingParser` therefore uses newer Docling PDF layout processing and can split the same document into different chunks, so an index built with an older version may differ from one built now; re-parse documents if their chunks must stay consistent. Spreadsheet currency and unit labels are also retained when present in cell formats, and headings with inline equations remain attached to their document sections.
+- The document extra keeps its OpenCV packages on version 4 to prevent incompatible shared `cv2` files from breaking imports.
+- **BREAKING**: S3 object operations reject keys containing `.` or `..` path segments with an error. Previously URL normalization could silently turn such a key into a different one (for example `a/../key` into `key`); use the normalized key instead. The bundled SQLite library is updated to 3.55.0.
+- Schema deduction in `pw.io.pulsar.read` accepts a field named `id`, which an explicit schema accepts as well, and logs the deduced schema as a class definition that can be pasted into the code.
+- `pw.io.fs.read` and the other filesystem readers (`pw.io.csv.read`, `pw.io.jsonlines.read`, `pw.io.plaintext.read`) in streaming mode no longer miss changes to a file that is replaced with `mv`/`rename`, or rewritten within the same second, while keeping its size and modification time. As a result, a newly written file may appear up to about a second later, and a file that keeps changing is reread at least every five seconds.
+
 ### Fixed
+- `pw.io.mssql.read` reads a `DATETIMEOFFSET` value with a non-zero offset as the instant it denotes. Previously the offset was applied twice, so `03:04:05 +01:00` was read as `01:04:05` UTC instead of `02:04:05` UTC.
+- CSV inputs accept timestamps ending in `Z` or `z` for columns declared as `DateTimeUtc`.
+- `pw.io.postgres.read` in `"streaming"` mode no longer keeps PostgreSQL from recycling the write-ahead log while the table is idle and other tables of the database are written.
+- `pw.io.postgres.read` in `"streaming"` mode keeps the row when an `UPDATE` of a table with `REPLICA IDENTITY FULL` leaves its primary key unchanged.
+
+## [0.35.0] - 2026-12-16
+
+### Added
+- `McpConfig` and `PathwayMcp` accept an `auth` parameter: a FastMCP authentication provider that protects an MCP server served over `streamable-http`, for example with OAuth access tokens issued by an authorization server.
+
+### Changed
+- `Table.ix` and `Table.ix_ref` check for missing target rows more cheaply: an update of a row that points to a target no longer triggers the check, and an update of a target row is checked once, not once per row pointing to it. Pipelines dominated by `ix` on frequently updated tables use 5-8% less CPU, a streaming `pw.stdlib.graphs.pagerank` about 5% less, and `pw.statistical.interpolate`, `asof_join` and `windowby` with session windows 2-4% less.
+- `pw.io.postgres.write` now sends the rows of a batch to PostgreSQL while the batch is still being prepared, instead of after it, so PostgreSQL ingests them in parallel with Pathway. Writing large batches is up to a third faster.
+- When a value cannot be written into its PostgreSQL column, the error of `pw.io.postgres.write` now names the column and the table, together with the cause.
+- Pathway no longer depends on `opentelemetry-sdk` and `opentelemetry-exporter-otlp-proto-grpc`, so it no longer caps `opentelemetry-sdk` below 1.46.0. The spans and logs of a run are now exported by the engine, the same way as its metrics; what reaches the telemetry and monitoring servers is unchanged.
+
+### Fixed
+- `Table.ix` and `Table.ix_ref` with `optional=True` and `Table.diff` no longer fail with a bare `AssertionError` when the indexed table has primary-key columns, for example one created with `id_from` or read with a schema that declares `primary_key=True`.
+- `pw.io.postgres.write` and `pw.io.postgres.read` no longer drop their connection with `Connection timed out (os error 110)` when PostgreSQL takes more than 0.3 seconds to accept data, for example during a large `COPY`: since 0.34.0 the default `tcp_user_timeout` of 5 minutes, or a value set in `postgres_settings`, was applied a thousand times shorter.
+- A pipeline reading from `pw.io.python.read` no longer crashes with `Fatal Python error` when it is stopped by SIGTERM, Ctrl+C or an error: `pw.run` now returns only after the connector has stopped using the interpreter.
+- When a run fails or is interrupted, the streaming readers waiting for new data now stop before `pw.run` returns, instead of staying alive in the process with their connections and subscriptions open until new data arrives. This applies to the file-system and object-storage readers, `pw.io.sqlite.read`, `pw.io.postgres.read`, `pw.io.mysql.read`, `pw.io.mssql.read`, `pw.io.mongodb.read`, `pw.io.elasticsearch.read`, `pw.io.deltalake.read`, `pw.io.iceberg.read`, `pw.io.kafka.read`, `pw.io.kinesis.read`, `pw.io.mqtt.read`, `pw.io.nats.read`, `pw.io.rabbitmq.read` and `pw.io.pulsar.read`. A notebook or service that runs the pipeline again in the same process no longer competes with the readers of the failed run.
+
+## [0.34.0] - 2026-12-08
+
+### Added
+- JSON input, JSON fields in CSV, MongoDB BSON input, Avro input, and JSON-valued columns from Python/HTTP, SQL and data-lake readers, and Debezium accept nested `pw.Schema` declarations to validate objects and arrays while keeping the column type JSON. Dot and bracket access to declared fields infer their types and decode bytes, dates, durations, pointers, numeric arrays, and wrapped Python objects without explicit conversions. Dot access is also supported for JSON columns without nested schemas. Delta Lake and Iceberg also decode native structs, lists and string-keyed maps into JSON columns. Pulsar registry deduction infers nested metadata and defaults for records, maps and arrays containing them, including named type references and typed dynamic map access.
+- Google Drive reads support parallel file downloads, configurable with `download_threads`.
+- `pw.Table.from_pandas`, `pw.Table.from_rows`, `pw.Table.from_markdown` and `pw.Table.from_parquet` create static tables. They behave the same as the corresponding `pw.debug.table_from_*` functions, which remain available.
+
+### Changed
+- Minimum versions of several dependencies were raised to releases that fix known security vulnerabilities: `aiohttp` 3.14.4, `requests` 2.33.0, `pyarrow` 17.0.0, `gitpython` 3.2.1, `opentelemetry-api`/`-sdk`/`-exporter-otlp-proto-grpc` 1.45.2, `geopy` 2.5.0, `scikit-learn` 1.5.0, and, in the optional extras, `litellm` 1.100.4, `langchain` 0.3.30, `langchain_community` 0.3.27, `protobuf` 5.29.6, `sentence_transformers` 5.6.0, `unstructured` 0.18.18, `pypdf` 6.21.4, `nltk` 3.10.4 and `jinja2` 3.1.6.
+- `opentelemetry-sdk` is now capped below 1.46.0: that release removed `LoggingHandler`, and `import pathway` failed with it installed.
+- `beartype` 0.23.1 is now allowed below Python 3.15 too, and `litellm` is no longer capped below 1.92 (or pinned to 1.83.0 on Python 3.14).
+- Pulsar registry inference (`schema=None`) now gives nested record/map fields their declared types, so remove redundant `.as_*()` calls when accessing them. Top-level arrays containing records or maps now use `pw.Json` with nested metadata. To keep untyped JSON access without nested validation, pass an explicit schema with `pw.Json` columns. See the [nested-schema migration guide](https://pathway.com/developers/user-guide/connect/schema/#migrating-code-that-uses-pulsar-registry-inference).
+
+### Fixed
+- `pw.debug.table_from_parquet` now respects the `id_from` and `unsafe_trusted_ids` arguments instead of silently ignoring them.
+- `pw.xpacks.llm.llms.OpenAIChat` now defaults to `gpt-5.6-terra` because OpenAI has retired `gpt-3.5-turbo`. The new default has different capabilities and pricing. Examples and templates that explicitly selected the retired model have also been updated.
 - Google Drive reads now retry temporary network and API failures when fetching metadata, listing files, and downloading content.
 - HTTP input and output connectors now report final HTTP 4xx/5xx responses as errors instead of reading their bodies as data or silently accepting failed writes. Retry backoff resets for each request, no delay follows the last attempt, and connections are reused between requests.
+- Runtime type checking preserves warnings and avoids hangs when multiple engine workers construct validation wrappers concurrently.
 
 ## [0.33.1] - 2026-11-05
 
@@ -132,6 +192,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `pw.io.mssql.read` and `pw.io.mssql.write` now correctly handle identifiers containing `]`.
 - `pw.io.kafka.read` now emits a `DeprecationWarning` (instead of a `SyntaxWarning`) when `topic` is passed as a list, and warns when an explicitly configured `auto.offset.reset` is overridden because `start_from_timestamp_ms` is set. It also logs a warning (previously an easy-to-miss info message) when `start_from_timestamp_ms` lands at or past the end of a partition, since no already-written data will be read from it.
 - `pw.io.mysql.write` now retries only transient MySQL errors — connection drops, deadlocks, lock-wait timeouts, "too many connections", and "server is shutting down" — with exponential backoff, and lets permanent failures (missing tables, syntax errors, constraint violations) propagate on the first attempt. Previously every error was retried up to three times, delaying permanent failures by several seconds before they surfaced.
+- **BREAKING**: `pw.io.mongodb.write` now rejects at construction time tables whose schemas contain a column named ``_id`` (in either output mode) or a column named ``diff`` or ``time`` (in ``stream_of_changes`` mode). Previously such configurations accepted the input and then either silently dropped the user value or failed during ``pw.run()`` with a MongoDB server error. Rename the conflicting column before writing, or — for ``diff``/``time`` — switch to ``output_table_type="snapshot"``.
+- `pw.io.mongodb.write` in ``stream_of_changes`` mode now emits every minibatch event. Row updates correctly produce both the ``diff = -1`` retraction of the old row and the ``diff = 1`` insertion of the new row, as the docstring describes.
+- `pw.io.mongodb.read` now surfaces an actionable error when the change stream is terminated by a DDL event (collection dropped or renamed, database dropped, or the server invalidates the cursor). Previously the connector silently skipped these events, which meant a watched collection that was recreated after a drop would produce empty output on subsequent runs.
 
 ### Fixed
 - `pw.io.mssql.read` in `mode="streaming"` no longer mistakes an unrelated table for a CDC-enabled one. SQL Server leaves a capture instance behind when a CDC-tracked table is dropped without `sp_cdc_disable_table`, and its dangling `source_object_id` can later be reused by a brand-new, non-CDC table; the CDC probe matched on that object id alone, so the reader would report the fresh table as CDC-enabled and then tail a stale change table forever instead of failing fast with a "CDC is not enabled on table" error. The probe now also requires the source table to currently exist and have `is_tracked_by_cdc = 1`.
@@ -163,11 +226,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 - **BREAKING**: `pw.io.iceberg.write` to a Glue catalog no longer accepts `DateTimeUtc` columns. Glue's metastore has no timezone-aware timestamp type, so previous versions silently dropped the timezone on read-back; writes now fail with an explicit error instead of corrupting the zone. To store UTC timestamps in Glue, convert to `DateTimeNaive` with UTC-normalized values, or write through the REST catalog, which preserves the timezone.
-- **BREAKING**: `pw.io.mongodb.write` now rejects at construction time tables whose schemas contain a column named ``_id`` (in either output mode) or a column named ``diff`` or ``time`` (in ``stream_of_changes`` mode). Previously such configurations accepted the input and then either silently dropped the user value or failed during ``pw.run()`` with a MongoDB server error. Rename the conflicting column before writing, or — for ``diff``/``time`` — switch to ``output_table_type="snapshot"``.
-- `pw.io.mongodb.write` in ``stream_of_changes`` mode now emits every minibatch event. Row updates correctly produce both the ``diff = -1`` retraction of the old row and the ``diff = 1`` insertion of the new row, as the docstring describes.
 - `pw.io.sqlite.read` now parses every Pathway column type. In addition to `int`, `float`, `str`, `bytes`, `pw.Json`, and their `Optional` forms, the reader now accepts `bool`, `pw.DateTimeNaive`, `pw.DateTimeUtc`, `pw.Duration`, `pw.Pointer`, `pw.PyObjectWrapper`, homogeneous `tuple` / `list`, and `np.ndarray`. Composite types are stored as `TEXT` using the same JSON encoding that `pw.io.jsonlines.write` emits. Booleans additionally accept PostgreSQL-style textual literals (`true`/`false`, `yes`/`no`, `on`/`off`, `t`/`f`, `y`/`n`; case-insensitive, whitespace-trimmed), and `float` columns tolerate values stored with `INTEGER` storage class.
 - `pw.io.mssql.read` and `pw.io.mssql.write` now retry transient SQL Server errors automatically.
-- `pw.io.mongodb.read` now surfaces an actionable error when the change stream is terminated by a DDL event (collection dropped or renamed, database dropped, or the server invalidates the cursor). Previously the connector silently skipped these events, which meant a watched collection that was recreated after a drop would produce empty output on subsequent runs.
 
 ### Fixed
 - `pw.io.http.rest_connector` no longer raises `TypeError: Cannot instantiate typing.Any` when a request column has the inferred default schema type (`Any`). The cast step now skips columns typed as `Any` instead of attempting to call the type as a constructor.
@@ -225,6 +285,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ### Changed
 - Most Python dependencies are now imported only if the related capabilities are used by a program.
 - **BREAKING**: Output connectors no longer wrap string header values in double quotes when sending them to Kafka or NATS. The string values are forwarded as-is. The `None` value is handled differently: in Kafka, it is serialized as a header without a value, while in NATS it becomes the string `"None"`.
+- The detection logic for the append-only Python connectors has been improved, syntactic analysis has been put in place.
 
 ## [0.28.0] - 2026-01-08
 
@@ -237,7 +298,6 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ### Changed
 - **BREAKING**: The `__str__` and `dumps` methods in `pw.Json` no longer enforce the result to be an ASCII string. This way, the behavior of `pw.debug.compute_and_print` is now consistent with other output connectors.
 - The window functions now internally use deterministic UDFs, where possible.
-- The detection logic for the append-only Python connectors has been improved, syntactic analysis has been put in place.
 
 ## [0.27.1] - 2025-12-08
 

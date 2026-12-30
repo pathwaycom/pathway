@@ -329,6 +329,7 @@ def table_from_rows(
     rows: list[tuple],
     unsafe_trusted_ids: bool = False,
     is_stream=False,
+    _stacklevel: int = 1,
 ) -> Table:
     """A function for creating a table from a list of tuples. Each tuple should describe
     one row of the input data (or stream), matching provided schema.
@@ -349,7 +350,10 @@ def table_from_rows(
             kwargs[colname].append(entry)
     df = pd.DataFrame.from_dict(kwargs)
     return table_from_pandas(
-        df, unsafe_trusted_ids=unsafe_trusted_ids, schema=schema, _stacklevel=5
+        df,
+        unsafe_trusted_ids=unsafe_trusted_ids,
+        schema=schema,
+        _stacklevel=_stacklevel + 4,
     )
 
 
@@ -485,7 +489,10 @@ def table_from_parquet(
 
     df = pd.read_parquet(path)
     return table_from_pandas(
-        df, id_from=None, unsafe_trusted_ids=False, _stacklevel=_stacklevel + 3
+        df,
+        id_from=id_from,
+        unsafe_trusted_ids=unsafe_trusted_ids,
+        _stacklevel=_stacklevel + 3,
     )
 
 

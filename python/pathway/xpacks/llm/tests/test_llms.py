@@ -15,6 +15,40 @@ from pathway.tests.utils import assert_table_equality
 from pathway.xpacks.llm import llms
 
 
+def test_hf_pipeline_preserves_default_and_explicit_model_dtype(tmp_path, monkeypatch):
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "torchinductor"))
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    tokenizers = pytest.importorskip("tokenizers")
+
+    config = transformers.GPT2Config(
+        vocab_size=4, n_positions=8, n_embd=8, n_layer=1, n_head=1
+    )
+    transformers.GPT2LMHeadModel(config).half().save_pretrained(tmp_path)
+    tokenizer = tokenizers.Tokenizer(
+        tokenizers.models.WordLevel(
+            {"[UNK]": 0, "[EOS]": 1, "hello": 2, "world": 3}, unk_token="[UNK]"
+        )
+    )
+    transformers.PreTrainedTokenizerFast(
+        tokenizer_object=tokenizer, unk_token="[UNK]", eos_token="[EOS]"
+    ).save_pretrained(tmp_path)
+
+    options = {"task": "text-generation", "local_files_only": True}
+    default = llms.HFPipelineChat(model=str(tmp_path), **options)
+    assert default.pipeline.model.dtype == torch.get_default_dtype()
+
+    explicit = llms.HFPipelineChat(
+        model=str(tmp_path), torch_dtype=torch.float16, **options
+    )
+    assert explicit.pipeline.model.dtype == torch.float16
+
+    nested = llms.HFPipelineChat(
+        model=str(tmp_path), model_kwargs={"torch_dtype": torch.float16}, **options
+    )
+    assert nested.pipeline.model.dtype == torch.float16
+
+
 def test_prompt_chat_single_qa():
     func = llms.prompt_chat_single_qa
     txt = "Pójdź, kińże tę chmurność w głąb flaszy 🍾."

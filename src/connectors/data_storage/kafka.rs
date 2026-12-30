@@ -21,8 +21,8 @@ use crate::persistence::frontier::OffsetAntichain;
 use crate::timestamp::current_unix_timestamp_ms;
 
 use super::{
-    ConnectorMode, MessageQueueTopic, ReadError, ReadResult, Reader, ReaderContext, StorageType,
-    WriteError, Writer,
+    ConnectorMode, MessageQueueTopic, ReadError, ReadResult, Reader, ReaderContext, StopSignal,
+    StorageType, WriteError, Writer,
 };
 use rdkafka::bindings as rdsys;
 use rdkafka::consumer::{BaseConsumer, Consumer, ConsumerContext, Rebalance};
@@ -639,9 +639,14 @@ pub struct KafkaReader {
     // are read back from `consumer.position()` when needed, so only the "owns
     // something" bit is kept here.
     has_assigned_partitions: bool,
+    stop: StopSignal,
 }
 
 impl Reader for KafkaReader {
+    fn stop_signal(&self) -> Option<StopSignal> {
+        Some(self.stop.clone())
+    }
+
     fn read(&mut self) -> Result<ReadResult, ReadError> {
         if let Some(deferred_read_result) = take(&mut self.deferred_read_result) {
             return Ok(deferred_read_result);
@@ -666,6 +671,9 @@ impl Reader for KafkaReader {
             match self.mode {
                 ConnectorMode::Streaming => {
                     let Some(kafka_message) = self.next_fetched_message(STREAMING_WAIT)? else {
+                        if self.stop.is_stopped() {
+                            return Ok(ReadResult::Finished);
+                        }
                         // Nothing arrived within the wait: go round again (the
                         // consumer queue gets served on every round).
                         continue;
@@ -1069,6 +1077,7 @@ impl KafkaReader {
             deferred_read_result: None,
             paused_for_backpressure: false,
             pending_messages: VecDeque::new(),
+            stop: StopSignal::new(),
         })
     }
 

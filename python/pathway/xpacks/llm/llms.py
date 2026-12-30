@@ -8,6 +8,7 @@ This module contains UDFs for calling LLMs chat services:
 """
 
 import copy
+import inspect
 import json
 import logging
 import uuid
@@ -109,7 +110,7 @@ class OpenAIChat(BaseChat):
             a valid ``CacheStrategy`` should be provided.
             See `Cache strategy <https://pathway.com/developers/api-docs/udfs#pathway.udfs.CacheStrategy>`_
             for more information. Defaults to None.
-        model: ID of the model to use. See the
+        model: ID of the model to use. Defaults to ``gpt-5.6-terra``. See the
             `model endpoint compatibility <https://platform.openai.com/docs/models/model-endpoint-compatibility>`_
             table for details on which models work with the Chat API.
         api_key: API key to be used for API calls to OpenAI. It must be either provided in the
@@ -161,8 +162,8 @@ class OpenAIChat(BaseChat):
 
             `See more information about frequency and presence penalties.
             <https://platform.openai.com/docs/guides/text-generation/parameter-details>`_
-        response_format: An object specifying the format that the model must output. Compatible with
-            `gpt-4-1106-preview` and `gpt-3.5-turbo-1106`.
+        response_format: An object specifying the format that the model must output.
+            Support depends on the selected model.
 
             Setting to `{ "type": "json_object" }` enables JSON mode, which guarantees the
             message the model generates is valid JSON.
@@ -232,7 +233,7 @@ class OpenAIChat(BaseChat):
     >>> chat = llms.OpenAIChat(model=None, retry_strategy=ExponentialBackoffRetryStrategy(max_retries=6))
     >>> t = pw.debug.table_from_markdown('''
     ... txt     | model
-    ... Wazzup? | gpt-3.5-turbo
+    ... Wazzup? | gpt-5.6-terra
     ... ''')
     >>> r = t.select(ret=chat(llms.prompt_chat_single_qa(t.txt), model=t.model))
     >>> r
@@ -246,7 +247,7 @@ class OpenAIChat(BaseChat):
             udfs.AsyncRetryStrategy | None
         ) = pw.udfs.ExponentialBackoffRetryStrategy(),
         cache_strategy: udfs.CacheStrategy | None = None,
-        model: str | None = "gpt-3.5-turbo",
+        model: str | None = "gpt-5.6-terra",
         *,
         async_mode: Literal["batch_async", "fully_async"] = "batch_async",
         **openai_kwargs,
@@ -369,7 +370,7 @@ class LiteLLMChat(BaseChat):
     >>> chat = llms.LiteLLMChat(model=None, retry_strategy=ExponentialBackoffRetryStrategy(max_retries=6))
     >>> t = pw.debug.table_from_markdown('''
     ... txt     | model
-    ... Wazzup? | gpt-3.5-turbo
+    ... Wazzup? | gpt-5.6-terra
     ... ''')
     >>> r = t.select(ret=chat(llms.prompt_chat_single_qa(t.txt), model=t.model))
     >>> r
@@ -509,6 +510,19 @@ class HFPipelineChat(BaseChat):
             import transformers
 
         super().__init__(max_batch_size=batch_size)
+        model_kwargs = pipeline_kwargs.get("model_kwargs")
+        dtype_keys = {"dtype", "torch_dtype"}
+        if not dtype_keys.intersection(pipeline_kwargs) and not (
+            isinstance(model_kwargs, dict) and dtype_keys.intersection(model_kwargs)
+        ):
+            # Transformers changed its default to "auto" and later renamed
+            # the argument. Preserve the previous model-loading default.
+            dtype_arg = (
+                "dtype"
+                if "dtype" in inspect.signature(transformers.pipeline).parameters
+                else "torch_dtype"
+            )
+            pipeline_kwargs[dtype_arg] = None
         self.pipeline = transformers.pipeline(
             model=model, device=device, **pipeline_kwargs
         )

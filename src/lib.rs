@@ -8,7 +8,8 @@
 #![allow(clippy::missing_errors_doc)]
 #![allow(clippy::missing_panics_doc)]
 
-// This dependency keeps syn features unified between normal and build dependencies.
+// These dependencies keep shared features unified across dependent crates.
+use ed25519_dalek_nats as _;
 use syn as _;
 
 pub mod connectors;

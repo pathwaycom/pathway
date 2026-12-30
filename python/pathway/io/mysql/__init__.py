@@ -15,6 +15,7 @@ from pathway.internals.table_io import table_from_datasource
 from pathway.internals.trace import trace_user_frame
 from pathway.io._utils import (
     SNAPSHOT_OUTPUT_TABLE_TYPE,
+    explore_schema,
     init_mode_from_str,
     read_schema,
 )
@@ -25,7 +26,7 @@ from pathway.io._utils import (
 def read(
     connection_string: str,
     table_name: str,
-    schema: type[Schema],
+    schema: type[Schema] | None = None,
     *,
     mode: Literal["static", "streaming"] = "streaming",
     server_id: int | None = None,
@@ -81,13 +82,28 @@ def read(
     different host, clear the persistence directory. Persistence applies to
     ``"streaming"`` mode; in ``"static"`` mode every run re-reads the full table.
 
+    Nested ``pw.Schema`` annotations validate JSON-valued columns and provide
+    typed dot and bracket access while the containers remain ``pw.Json``.
+    Encoded leaves use JSON representations, such as base64 strings for bytes.
+    Missing nested fields require defaults, including optional fields; explicit
+    nulls never use defaults. See the
+    `schema guide </developers/user-guide/connect/schema/#nested-json-schemas-and-field-access>`_
+    for supported types and examples.
+
     Args:
         connection_string: \
 `Connection string <https://dev.mysql.com/doc/connector-j/en/connector-j-reference-jdbc-url-format.html>`_ \
 for the MySQL database. It must include the database name, e.g.
             ``"mysql://user:password@localhost:3306/mydb"``.
         table_name: Name of the table to read from.
-        schema: Schema of the resulting table.
+        schema: Schema of the resulting table. If omitted, it is deduced from
+            ``information_schema`` when the table is constructed: every column is
+            read, its type follows the type conversion table of the input
+            connector, nullable columns become optional, and the columns of the
+            table's primary key are marked as primary keys. A column of a type the
+            connector cannot read makes the deduction fail. The deduced schema is
+            logged, so it can be copied into the code. Persistence and
+            multi-process runs require an explicit schema.
         mode: ``"streaming"`` (the default) reads a snapshot and then tails the
             binary log for live changes; requires row-based binary logging.
             ``"static"`` reads the full table once as a snapshot, then terminates;
@@ -181,9 +197,52 @@ for the MySQL database. It must include the database name, e.g.
     ... )
     >>> pw.io.jsonlines.write(table, "output.jsonl")  # doctest: +SKIP
     >>> pw.run(persistence_config=persistence_config)  # doctest: +SKIP
+
+    Read an ``orders`` table with an integer primary key ``key`` and a
+    ``payload`` column of type ``JSON`` containing
+    ``{"price": 12.5, "content": "AQI="}``. Bytes inside the JSON value use base64,
+    even when the database also supports native binary columns.
+
+    >>> getfixture("requires_license")  # NODOCS
+    >>> import pathway as pw
+    >>> class Payload(pw.Schema):
+    ...     price: float
+    ...     content: bytes
+    ...     currency: str = pw.column_definition(default_value="USD")
+    >>> class NestedInput(pw.Schema):
+    ...     key: int = pw.column_definition(primary_key=True)
+    ...     payload: Payload
+    >>> table = pw.io.mysql.read(
+    ...     "mysql://testuser:testpass@localhost:3306/testdb",
+    ...     table_name="orders", schema=NestedInput, mode="static",
+    ... )
+    >>> result = table.select(
+    ...     price=table.payload.price,
+    ...     content=table.payload.content,
+    ...     currency=table.payload.currency,
+    ... )
+
+    ``table.payload`` remains ``pw.Json``; the selected columns have types
+    ``float``, ``bytes`` and ``str``. No ``.as_float()`` conversion is needed.
     """
     _check_entitlements("mysql")
 
+    is_streaming = mode == "streaming"
+
+    data_storage = api.DataStorage(
+        storage_type="mysql",
+        connection_string=connection_string,
+        table_name=table_name,
+        mode=(
+            api.ConnectorMode.STREAMING if is_streaming else api.ConnectorMode.STATIC
+        ),
+        mysql_server_id=server_id,
+        deduced_schema=schema is None,
+    )
+    if schema is None:
+        schema = explore_schema(
+            data_storage, source_description=f"the MySQL table {table_name!r}"
+        )
     schema, api_schema = read_schema(schema)
 
     primary_key_columns = schema.primary_key_columns()
@@ -207,17 +266,6 @@ for the MySQL database. It must include the database name, e.g.
             "rows."
         )
 
-    is_streaming = mode == "streaming"
-
-    data_storage = api.DataStorage(
-        storage_type="mysql",
-        connection_string=connection_string,
-        table_name=table_name,
-        mode=(
-            api.ConnectorMode.STREAMING if is_streaming else api.ConnectorMode.STATIC
-        ),
-        mysql_server_id=server_id,
-    )
     data_format = api.DataFormat(
         format_type="transparent",
         session_type=api.SessionType.UPSERT,

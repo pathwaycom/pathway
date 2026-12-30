@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use pathway_engine::connectors::data_format::{IdentityParser, KeyGenerationPolicy};
 use pathway_engine::connectors::data_storage::{
-    DataEventType, ReadError, ReadResult, Reader, ReaderContext, StorageType,
+    DataEventType, ReadError, ReadResult, Reader, ReaderContext, StopSignal, StorageType,
 };
 use pathway_engine::connectors::wakeup;
 use pathway_engine::connectors::{Connector, Entry, OffsetKey, OffsetValue, SessionType};
@@ -87,7 +87,15 @@ fn read_through_connector(n_messages: usize, fetched_ahead: usize) -> Vec<Entry>
     };
     let wakeup = wakeup::for_current_thread();
     let reporter = PanicErrorReporter::default();
-    Connector::read_realtime_updates(&mut reader, &mut parser, &sender, &wakeup, &reporter, None);
+    Connector::read_realtime_updates(
+        &mut reader,
+        &mut parser,
+        &sender,
+        &wakeup,
+        &reporter,
+        None,
+        &StopSignal::default(),
+    );
     drop(sender);
     collector.join().unwrap();
     Arc::try_unwrap(entries).unwrap().into_inner().unwrap()
@@ -236,6 +244,7 @@ fn test_engine_thread_is_woken_once_the_rows_are_in_the_channel() {
             &wakeup,
             &reporter,
             None,
+            &StopSignal::default(),
         );
     });
     let started = Instant::now();

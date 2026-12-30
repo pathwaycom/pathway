@@ -6,11 +6,10 @@ use std::collections::VecDeque;
 use std::io::Cursor;
 use std::mem::take;
 use std::sync::Arc;
-use std::thread::sleep;
 use std::time::Duration;
 
 use crate::connectors::data_storage::scanner::{PosixLikeScanner, QueuedAction};
-use crate::connectors::data_storage::{CommitPossibility, ConnectorMode};
+use crate::connectors::data_storage::{CommitPossibility, ConnectorMode, StopSignal};
 use crate::connectors::data_tokenize::Tokenize;
 use crate::connectors::metadata::FileLikeMetadata;
 use crate::connectors::{
@@ -53,6 +52,7 @@ pub struct PosixLikeReader {
     cached_object_storage: CachedObjectStorage,
     current_action: Option<CurrentAction>,
     scanner_actions_queue: VecDeque<QueuedAction>,
+    stop: StopSignal,
 }
 
 impl PosixLikeReader {
@@ -75,11 +75,16 @@ impl PosixLikeReader {
             current_action: None,
             scanner_actions_queue: VecDeque::new(),
             cached_object_storage: CachedObjectStorage::new(Box::new(MockKVStorage {}))?,
+            stop: StopSignal::new(),
         })
     }
 }
 
 impl Reader for PosixLikeReader {
+    fn stop_signal(&self) -> Option<StopSignal> {
+        Some(self.stop.clone())
+    }
+
     fn seek(&mut self, frontier: &OffsetAntichain) -> Result<(), ReadError> {
         let offset_value = frontier.get_offset(&OffsetKey::Empty);
         let Some(offset_value) = offset_value else {
@@ -183,26 +188,7 @@ impl PosixLikeReader {
         // If there is an ongoing action, we must finalize it
         // and emit the corresponding event.
         if let Some(current_action) = take(&mut self.current_action) {
-            let commit_possibility = match current_action.action {
-                QueuedAction::Delete(_) => CommitPossibility::Possible,
-                QueuedAction::Update(path, metadata) => {
-                    self.scanner_actions_queue
-                        .push_front(QueuedAction::Read(path, metadata));
-                    CommitPossibility::Forbidden
-                }
-                QueuedAction::Read(path, _) => {
-                    let are_deletions_enabled = self.are_deletions_enabled();
-                    if !self.is_persisted && !are_deletions_enabled {
-                        // Don't store a copy in memory if it won't be
-                        // needed for undoing an object.
-                        self.cached_object_storage
-                            .remove_object(path.as_ref())
-                            .expect("Removal from InMemory cache should not fail");
-                    }
-                    CommitPossibility::Possible
-                }
-            };
-            return Ok(Some(ReadResult::FinishedSource { commit_possibility }));
+            return Ok(Some(self.finish_action(current_action.action)));
         }
 
         // Find the next valid action to execute
@@ -211,7 +197,7 @@ impl PosixLikeReader {
             let action = self.scanner_actions_queue.pop_front();
             match &action {
                 Some(QueuedAction::Read(path, queued_metadata)) => {
-                    let (cached_object_contents, metadata) = if self.only_provide_metadata {
+                    let (cached_object_contents, mut metadata) = if self.only_provide_metadata {
                         (Vec::new(), queued_metadata.clone())
                     } else {
                         match self.read_object_consistently(path, queued_metadata) {
@@ -224,6 +210,11 @@ impl PosixLikeReader {
                             }
                         }
                     };
+                    if !self.only_provide_metadata {
+                        // Without contents there is nothing to verify later:
+                        // any further change shows up in the metadata itself.
+                        self.scanner.prepare_metadata_for_cache(path, &mut metadata);
+                    }
                     let contents_for_caching = if are_deletions_enabled {
                         cached_object_contents.clone()
                     } else {
@@ -250,6 +241,16 @@ impl PosixLikeReader {
                         .cached_object_storage
                         .get_object_with_metadata(path.as_ref())
                         .expect("Copy of a cached object must be present to perform deletion");
+                    if let Some(QueuedAction::Update(_, queued_metadata)) = &action {
+                        if self.settle_unchanged_update(
+                            path,
+                            queued_metadata,
+                            &old_metadata,
+                            &cached_object_contents,
+                        )? {
+                            continue;
+                        }
+                    }
                     self.cached_object_storage
                         .remove_object(path.as_ref())
                         .expect("Cached object storage doesn't contain an indexed object");
@@ -275,12 +276,87 @@ impl PosixLikeReader {
                         }
                         if self.scanner_actions_queue.is_empty() {
                             // Don't poll the backend too often.
-                            sleep(Self::sleep_duration());
+                            if self.stop.sleep(Self::sleep_duration()) {
+                                return Ok(None);
+                            }
                         }
                     } else {
                         return Ok(None);
                     }
                 }
+            }
+        }
+    }
+
+    fn finish_action(&mut self, action: QueuedAction) -> ReadResult {
+        let commit_possibility = match action {
+            QueuedAction::Delete(_) => CommitPossibility::Possible,
+            QueuedAction::Update(path, metadata) => {
+                self.scanner_actions_queue
+                    .push_front(QueuedAction::Read(path, metadata));
+                CommitPossibility::Forbidden
+            }
+            QueuedAction::Read(path, _) => {
+                let are_deletions_enabled = self.are_deletions_enabled();
+                if !self.is_persisted && !are_deletions_enabled {
+                    // Don't store a copy in memory if it won't be
+                    // needed for undoing an object.
+                    self.cached_object_storage
+                        .remove_object(path.as_ref())
+                        .expect("Removal from InMemory cache should not fail");
+                }
+                CommitPossibility::Possible
+            }
+        };
+        ReadResult::FinishedSource { commit_possibility }
+    }
+
+    /// Handles an update whose physical metadata matches the cached copy:
+    /// a provisional read that only needs verification, or an object from
+    /// an older snapshot that only needs to learn its inode. Returns `true`
+    /// when the update is fully handled, i.e. the contents are unchanged and
+    /// the cache entry is refreshed without retracting and reinserting rows,
+    /// or when verification failed and will be retried on a later scan.
+    ///
+    /// The rows already emitted for the object carry `old_metadata`, and a
+    /// later retraction is built from the cached copy, so the refreshed entry
+    /// keeps every user-visible field of `old_metadata` and only updates the
+    /// fields that never reach a row: the inode and the verification marker.
+    fn settle_unchanged_update(
+        &mut self,
+        path: &[u8],
+        queued_metadata: &FileLikeMetadata,
+        old_metadata: &FileLikeMetadata,
+        cached_object_contents: &[u8],
+    ) -> Result<bool, ReadError> {
+        let mut refreshed = old_metadata.clone();
+        if refreshed.inode.is_none() {
+            refreshed.inode = queued_metadata.inode;
+        }
+        if refreshed.is_changed(queued_metadata) {
+            return Ok(false);
+        }
+        if self.only_provide_metadata {
+            // Rows hold nothing but metadata, and it is physically unchanged.
+            refreshed.needs_final_read = false;
+            self.cached_object_storage
+                .place_object(path, cached_object_contents, refreshed)?;
+            return Ok(true);
+        }
+        match self.read_object_consistently(path, queued_metadata) {
+            Ok((contents, metadata))
+                if contents == cached_object_contents && !refreshed.is_changed(&metadata) =>
+            {
+                self.scanner
+                    .prepare_metadata_for_cache(path, &mut refreshed);
+                self.cached_object_storage
+                    .place_object(path, &contents, refreshed)?;
+                Ok(true)
+            }
+            Ok(_) => Ok(false),
+            Err(e) => {
+                error!("Failed to verify a provisional object: {e}");
+                Ok(true)
             }
         }
     }

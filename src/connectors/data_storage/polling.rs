@@ -133,11 +133,10 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::thread::sleep;
 use std::time::Duration;
 
 use crate::connectors::data_storage::{
-    CommitPossibility, ConnectorMode, ReadError, ReadResult, Reader, StorageType,
+    CommitPossibility, ConnectorMode, ReadError, ReadResult, Reader, StopSignal, StorageType,
 };
 use crate::connectors::metadata::PollingMetadata;
 use crate::connectors::offset::{Offset, OffsetKey, OffsetValue};
@@ -249,6 +248,7 @@ pub struct PollingReader<Source: PollingDataSource> {
     buffer: Vec<ReadResult>,
     /// In static mode, the reader finishes once a poll drains the source.
     finished: bool,
+    stop: StopSignal,
 }
 
 /// The watermark before any row has been read. `i64::MIN` makes the first
@@ -276,6 +276,7 @@ impl<Source: PollingDataSource> PollingReader<Source> {
             last_settled_state: None,
             buffer: Vec::new(),
             finished: false,
+            stop: StopSignal::new(),
         }
     }
 
@@ -426,6 +427,10 @@ impl<Source: PollingDataSource> PollingReader<Source> {
 }
 
 impl<Source: PollingDataSource> Reader for PollingReader<Source> {
+    fn stop_signal(&self) -> Option<StopSignal> {
+        Some(self.stop.clone())
+    }
+
     fn read(&mut self) -> Result<ReadResult, ReadError> {
         loop {
             if let Some(result) = self.buffer.pop() {
@@ -442,7 +447,9 @@ impl<Source: PollingDataSource> Reader for PollingReader<Source> {
             // sleeping. Only an empty-and-drained poll waits or finishes.
             if self.buffer.is_empty() && drained {
                 if self.mode.is_polling_enabled() {
-                    sleep(self.poll_interval);
+                    if self.stop.sleep(self.poll_interval) {
+                        return Ok(ReadResult::Finished);
+                    }
                 } else {
                     // Static mode: nothing left to read, so we are done.
                     self.finished = true;

@@ -100,6 +100,21 @@ behind it. The cost of producing a change and the cost of understanding one have
 simply drifted a long way apart, and without any context that whole gap lands on a
 maintainer.
 
+## Coding agents and skills
+
+The repository comes with instructions for coding agents in [`AGENTS.md`](AGENTS.md)
+and with **skills** for common tasks in [`.agents/skills/`](.agents/skills/), such as
+adding or extending a connector or investigating a failing or flaky test. Each skill
+is a `SKILL.md` file that says when it applies and describes how we do that task:
+which files to touch, which tests and checks to run, and what a finished change
+looks like.
+
+Before you start, look through the skills and check whether one already covers what
+you want to do. If it does, please use it rather than your own approach: a change
+made along the same path as the maintainers' is easier to review and much more
+likely to be accepted. In Claude Code a skill is invoked as `/<name>`, in Codex as
+`$<name>`, and most agents also load a matching skill on their own.
+
 ## Running the PR Python tests
 
 The **Python tests** workflow runs on pull requests to `main`, pushes to `main`,

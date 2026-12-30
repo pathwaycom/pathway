@@ -1,6 +1,8 @@
 use opentelemetry::{trace::noop::NoopTracerProvider, InstrumentationScope};
 use std::{
-    sync::Arc,
+    env,
+    ffi::OsString,
+    sync::{Arc, Mutex},
     thread::{Builder, JoinHandle},
     time::{Duration, SystemTime},
 };
@@ -30,6 +32,7 @@ use opentelemetry_sdk::{
 use opentelemetry_semantic_conventions::resource::{
     SERVICE_INSTANCE_ID, SERVICE_NAME, SERVICE_NAMESPACE, SERVICE_VERSION,
 };
+use rustls_pki_types::TrustAnchor;
 use sysinfo::{get_current_pid, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::sync::mpsc;
 use tonic::transport::ClientTlsConfig;
@@ -64,6 +67,54 @@ const LOCAL_DEV_NAMESPACE: &str = "local-dev";
 
 mod exporter;
 use self::exporter::SqliteExporter;
+pub mod python;
+
+/// TLS settings of the OTLP exporters. Loading the platform's root
+/// certificates takes milliseconds and every run builds an exporter per
+/// server, so the roots are loaded once for each value of the variables that
+/// locate them.
+fn exporter_tls_config() -> ClientTlsConfig {
+    type Roots = (
+        (Option<OsString>, Option<OsString>),
+        Arc<Vec<TrustAnchor<'static>>>,
+    );
+    static ROOTS: Mutex<Option<Roots>> = Mutex::new(None);
+
+    let location = (env::var_os("SSL_CERT_FILE"), env::var_os("SSL_CERT_DIR"));
+    let anchors = {
+        let mut roots = ROOTS.lock().unwrap();
+        match roots.as_ref() {
+            Some((loaded_from, anchors)) if *loaded_from == location => anchors.clone(),
+            _ => {
+                let anchors = Arc::new(load_native_roots());
+                *roots = Some((location, anchors.clone()));
+                anchors
+            }
+        }
+    };
+    if anchors.is_empty() {
+        // Let the exporter report that there are no roots to verify against.
+        return ClientTlsConfig::new().with_enabled_roots();
+    }
+    ClientTlsConfig::new().trust_anchors(anchors.iter().cloned())
+}
+
+fn load_native_roots() -> Vec<TrustAnchor<'static>> {
+    let result = rustls_native_certs::load_native_certs();
+    if !result.errors.is_empty() {
+        debug!(
+            "errors occurred when loading native certs: {:?}",
+            result.errors
+        );
+    }
+    // Like the exporters themselves, skip the certificates that do not parse.
+    result
+        .certs
+        .iter()
+        .filter_map(|cert| webpki::anchor_from_trusted_cert(cert).ok())
+        .map(|anchor| anchor.to_owned())
+        .collect()
+}
 
 struct Telemetry {
     pub config: Box<TelemetryEnabled>,
@@ -106,7 +157,7 @@ impl Telemetry {
                 .with_protocol(Protocol::Grpc)
                 .with_endpoint(endpoint)
                 .with_timeout(OPENTELEMETRY_EXPORT_TIMEOUT)
-                .with_tls_config(ClientTlsConfig::new().with_enabled_roots())
+                .with_tls_config(exporter_tls_config())
                 .build()
                 .expect("exporter initialization should not fail");
 
@@ -131,7 +182,7 @@ impl Telemetry {
                 .with_protocol(Protocol::Grpc)
                 .with_endpoint(endpoint)
                 .with_timeout(OPENTELEMETRY_EXPORT_TIMEOUT)
-                .with_tls_config(ClientTlsConfig::new().with_enabled_roots())
+                .with_tls_config(exporter_tls_config())
                 .build()
                 .expect("exporter initialization should not fail");
 
@@ -212,7 +263,11 @@ impl TelemetryObserver {
         mut shutdown: mpsc::Receiver<()>,
     ) {
         let mut interval = tokio::time::interval(interval);
-        let mut sys: System = System::new();
+        // Without `System` only the process memory usage is unavailable; the
+        // remaining metrics are still collected.
+        let mut sys = System::new()
+            .inspect_err(|e| error!("Failed to initialize process memory monitoring: {e}"))
+            .ok();
         let pid = get_current_pid().expect("Failed to get current PID");
         let mut memory_watchdog = MemoryWatchdog::new();
 
@@ -234,7 +289,7 @@ impl TelemetryObserver {
                 }
                 _ = interval.tick() => {
                     if global_gauges.is_some() || detailed_gauges.is_some() {
-                        match SystemMetrics::new(&mut sys, pid) {
+                        match SystemMetrics::new(sys.as_mut(), pid) {
                             Ok(system_metrics) => {
                                 if let Some(g) = global_gauges.as_ref() {
                                     g.record_system_metrics(&system_metrics);
@@ -543,14 +598,17 @@ struct SystemMetrics {
 }
 
 impl SystemMetrics {
-    fn new(sys: &mut System, pid: Pid) -> Result<SystemMetrics> {
-        Self::refresh_process_specifics(pid, sys);
+    fn new(sys: Option<&mut System>, pid: Pid) -> Result<SystemMetrics> {
+        let memory_usage = sys.and_then(|sys| {
+            Self::refresh_process_specifics(pid, sys);
+            sys.process(pid).map(sysinfo::Process::memory)
+        });
 
         let usage = getrusage(UsageWho::RUSAGE_SELF)
             .map_err(|e| DynError::from(format!("Failed to call getrusage: {e}")))?;
 
         Ok(Self {
-            memory_usage: sys.process(pid).map(sysinfo::Process::memory),
+            memory_usage,
             cpu_user_time: usage.user_time().num_seconds() as i64,
             cpu_system_time: usage.system_time().num_seconds() as i64,
         })

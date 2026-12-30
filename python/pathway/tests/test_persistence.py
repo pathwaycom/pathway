@@ -1303,3 +1303,40 @@ def test_ix_two_sources(tmp_path, mode):
     # Run 3: right-side row modified
     _rewrite_file(bonus_path / "1.csv", ["label,add", "a,90", "b,50"])
     do_run({"a,40,-1", "a,100,1"})
+
+
+@pytest.mark.parametrize(
+    "mode", [api.PersistenceMode.PERSISTING, api.PersistenceMode.OPERATOR_PERSISTING]
+)
+@pytest.mark.parametrize("operation", ["ix", "restrict", "with_universe_of"])
+@only_with_license_key("mode", [api.PersistenceMode.OPERATOR_PERSISTING])
+def test_missing_row_resolved_after_recovery(tmp_path, mode, operation):
+    class InputSchema(pw.Schema):
+        key: int = pw.column_definition(primary_key=True)
+        value: int
+
+    def logic(source, target):
+        pw.io.csv.write(pw.global_error_log(), tmp_path / "errors.csv")
+        if operation == "ix":
+            result = target.ix(target.pointer_from(source.key), context=source)
+        elif operation == "restrict":
+            source.promise_universe_is_subset_of(target)
+            result = target.restrict(source)
+        else:
+            result = target.with_universe_of(source)
+        return source.select(key=source.key, result=pw.fill_error(result.value, -999))
+
+    run, _, _ = get_two_tables_runner(
+        tmp_path, mode, logic, InputSchema, terminate_on_error=False
+    )
+    run(["key,value", "1,7"], ["key,value"], {"1,-999,1"})
+    run(["key,value"], ["key,value"], set())
+    # Restoring an unresolved lookup must not report the same error again.
+    import csv
+
+    if mode == api.PersistenceMode.OPERATOR_PERSISTING:
+        with (tmp_path / "errors.csv").open() as errors:
+            assert not list(csv.DictReader(errors))
+    run(["key,value"], ["key,value", "1,200"], {"1,-999,-1", "1,200,1"})
+    # Rehydration alone must produce no externally visible rows.
+    run(["key,value"], ["key,value"], set())

@@ -34,6 +34,13 @@ pub struct FileLikeMetadata {
     // Record acquisition time. Required for the real-time indexer processes
     // to determine the gap between finding file and indexing it.
     seen_at: u64,
+
+    // Persisted by the cached-object batch extension, keeping the original
+    // metadata encoding and user-visible JSON unchanged.
+    #[serde(skip)]
+    pub inode: Option<u64>,
+    #[serde(skip)]
+    pub needs_final_read: bool,
 }
 
 impl FileLikeMetadata {
@@ -49,6 +56,8 @@ impl FileLikeMetadata {
             path: path.to_string_lossy().to_string(),
             size: meta.len(),
             seen_at: current_unix_timestamp_secs(),
+            inode: file_inode(meta),
+            needs_final_read: false,
         }
     }
 
@@ -78,43 +87,73 @@ impl FileLikeMetadata {
             path: object.key.clone(),
             size: object.size,
             seen_at: current_unix_timestamp_secs(),
+            inode: None,
+            needs_final_read: false,
         }
     }
 
     /// Checks if file contents could have been changed.
     ///
-    /// `ScannerTag` and `OwnerInterner::is_changed` mirror exactly the fields
-    /// compared here. If this method changes, they must be updated in sync.
+    /// `ScannerTag` and `OwnerInterner::is_changed` mirror these fields and
+    /// additionally request verification of provisional reads. Keep the
+    /// physical change comparisons in sync.
     pub fn is_changed(&self, other: &FileLikeMetadata) -> bool {
         self.modified_at != other.modified_at
             || self.size != other.size
             || self.owner != other.owner
+            || inode_differs(self.inode, other.inode)
     }
+}
+
+/// Older snapshots have no inode. Revalidate their filesystem objects once
+/// rather than silently adopting an inode for potentially replaced contents.
+fn inode_differs(stored: Option<u64>, actual: Option<u64>) -> bool {
+    actual.is_some() && stored != actual
+}
+
+// The `Option` matches the non-unix variant below, where no inode exists.
+#[cfg(target_family = "unix")]
+#[allow(clippy::unnecessary_wraps)]
+fn file_inode(metadata: &std::fs::Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(metadata.ino())
+}
+
+#[cfg(not(target_family = "unix"))]
+fn file_inode(_metadata: &std::fs::Metadata) -> Option<u64> {
+    None
 }
 
 /// A compact digest of `FileLikeMetadata` holding only the fields that
 /// `FileLikeMetadata::is_changed` compares. The posix-like scanners keep one
 /// tag per watched object in RAM, so it must stay small and heap-free: the
 /// owner string is replaced by an id interned in `OwnerInterner`, and the
-/// optional modification time is manually unpacked into a value plus a
-/// `has_mtime` flag — `Option<u64>` has no niche and would inflate the
-/// struct from 24 to 32 bytes.
+/// optional modification time and inode are manually unpacked into a value
+/// plus a `has_*` flag each — `Option<u64>` has no niche and two of them
+/// would inflate the struct from 32 to 48 bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScannerTag {
     modified_at: u64, // Meaningful only when `has_mtime`; 0 otherwise.
     size: u64,
+    inode: u64, // Meaningful only when `has_inode`; 0 otherwise.
     owner_id: u32,
     has_mtime: bool,
+    has_inode: bool,
+    needs_final_read: bool,
 }
 
 // The tag is held once per watched object of the scanned corpora, multiplied
 // by the hash map load factor, so every byte counts. If a new field makes it
 // legitimately larger, update this assertion consciously.
-const _: () = assert!(std::mem::size_of::<ScannerTag>() == 24);
+const _: () = assert!(std::mem::size_of::<ScannerTag>() == 32);
 
 impl ScannerTag {
     fn modified_at(&self) -> Option<u64> {
         self.has_mtime.then_some(self.modified_at)
+    }
+
+    fn inode(&self) -> Option<u64> {
+        self.has_inode.then_some(self.inode)
     }
 }
 
@@ -135,17 +174,21 @@ impl OwnerInterner {
         ScannerTag {
             modified_at: metadata.modified_at.unwrap_or(0),
             has_mtime: metadata.modified_at.is_some(),
+            inode: metadata.inode.unwrap_or(0),
+            has_inode: metadata.inode.is_some(),
+            needs_final_read: metadata.needs_final_read,
             size: metadata.size,
             owner_id: self.intern_owner(metadata.owner.as_deref()),
         }
     }
 
-    /// Mirrors `FileLikeMetadata::is_changed` for a stored tag and the actual
-    /// metadata of the object. An owner that was never interned can't be equal
+    /// Compares physical metadata and requests verification of provisional reads. An owner that was never interned can't be equal
     /// to any stored owner, hence it always compares as changed.
     pub fn is_changed(&self, stored: &ScannerTag, actual: &FileLikeMetadata) -> bool {
-        stored.modified_at() != actual.modified_at
+        stored.needs_final_read
+            || stored.modified_at() != actual.modified_at
             || stored.size != actual.size
+            || inode_differs(stored.inode(), actual.inode)
             || self.lookup_owner(actual.owner.as_deref()) != Some(stored.owner_id)
     }
 
@@ -359,7 +402,12 @@ fn metadata_time_to_unix_timestamp(timestamp: Option<SystemTime>) -> Option<u64>
 mod tests {
     use super::*;
 
-    fn metadata(modified_at: Option<u64>, size: u64, owner: Option<&str>) -> FileLikeMetadata {
+    fn metadata(
+        modified_at: Option<u64>,
+        size: u64,
+        owner: Option<&str>,
+        inode: Option<u64>,
+    ) -> FileLikeMetadata {
         FileLikeMetadata {
             created_at: None,
             modified_at,
@@ -367,6 +415,8 @@ mod tests {
             path: "/data/file.txt".to_string(),
             size,
             seen_at: 0,
+            inode,
+            needs_final_read: false,
         }
     }
 
@@ -374,15 +424,21 @@ mod tests {
     fn test_scanner_tag_mirrors_is_changed() {
         let mut interner = OwnerInterner::default();
         let cases = [
-            metadata(Some(10), 4, Some("alice")),
-            metadata(Some(10), 4, Some("bob")),
-            metadata(Some(10), 4, None),
-            metadata(Some(11), 4, Some("alice")),
-            metadata(Some(10), 5, Some("alice")),
-            metadata(None, 4, Some("alice")),
+            metadata(Some(10), 4, Some("alice"), Some(100)),
+            metadata(Some(10), 4, Some("bob"), Some(100)),
+            metadata(Some(10), 4, None, Some(100)),
+            metadata(Some(11), 4, Some("alice"), Some(100)),
+            metadata(Some(10), 5, Some("alice"), Some(100)),
+            metadata(None, 4, Some("alice"), Some(100)),
             // `Some(0)` must stay distinct from `None`: the tag stores the
             // missing modification time as 0 plus a separate flag.
-            metadata(Some(0), 4, Some("alice")),
+            metadata(Some(0), 4, Some("alice"), Some(100)),
+            // A swapped inode alone marks a change, while a missing inode
+            // (snapshot-restored metadata, non-POSIX backend) is inert.
+            metadata(Some(10), 4, Some("alice"), Some(101)),
+            metadata(Some(10), 4, Some("alice"), None),
+            // `Some(0)` must stay distinct from `None` for the inode too.
+            metadata(Some(10), 4, Some("alice"), Some(0)),
         ];
         let tags: Vec<_> = cases.iter().map(|m| interner.tag(m)).collect();
         for (stored, tag) in cases.iter().zip(&tags) {
@@ -399,16 +455,35 @@ mod tests {
     #[test]
     fn test_scanner_tag_unknown_owner_counts_as_changed() {
         let mut interner = OwnerInterner::default();
-        let stored = metadata(Some(10), 4, Some("alice"));
+        let stored = metadata(Some(10), 4, Some("alice"), None);
         let tag = interner.tag(&stored);
         // An owner string never seen by the interner can't match any stored id.
-        assert!(interner.is_changed(&tag, &metadata(Some(10), 4, Some("charlie"))));
-        assert!(interner.is_changed(&tag, &metadata(Some(10), 4, None)));
-        assert!(!interner.is_changed(&tag, &metadata(Some(10), 4, Some("alice"))));
+        assert!(interner.is_changed(&tag, &metadata(Some(10), 4, Some("charlie"), None)));
+        assert!(interner.is_changed(&tag, &metadata(Some(10), 4, None, None)));
+        assert!(!interner.is_changed(&tag, &metadata(Some(10), 4, Some("alice"), None)));
 
-        let stored_ownerless = metadata(Some(10), 4, None);
+        let stored_ownerless = metadata(Some(10), 4, None, None);
         let tag_ownerless = interner.tag(&stored_ownerless);
-        assert!(interner.is_changed(&tag_ownerless, &metadata(Some(10), 4, Some("charlie"))));
-        assert!(!interner.is_changed(&tag_ownerless, &metadata(Some(10), 4, None)));
+        assert!(interner.is_changed(
+            &tag_ownerless,
+            &metadata(Some(10), 4, Some("charlie"), None)
+        ));
+        assert!(!interner.is_changed(&tag_ownerless, &metadata(Some(10), 4, None, None)));
+    }
+
+    #[test]
+    fn test_inode_swap_alone_marks_file_as_changed() {
+        // The rename-based atomic replacement pattern: the path points at a
+        // different inode while mtime (second precision), size and owner all
+        // stay equal — the inode must be the signal that catches it.
+        let old = metadata(Some(10), 4, Some("alice"), Some(100));
+        let renamed = metadata(Some(10), 4, Some("alice"), Some(200));
+        assert!(old.is_changed(&renamed));
+
+        // An older snapshot must be revalidated before adopting an inode.
+        // A backend without inodes does not gain an identity signal.
+        let unknown = metadata(Some(10), 4, Some("alice"), None);
+        assert!(!old.is_changed(&unknown));
+        assert!(unknown.is_changed(&old));
     }
 }

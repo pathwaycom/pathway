@@ -7,17 +7,21 @@ import multiprocessing
 import os
 import pathlib
 import socket
+import threading
 import time
 
 import pytest
 
 from pathway.tests.utils import PortBlockRegistry
 
+from . import base
 from .base import (
     FS_STORAGE_NAME,
     INPUT_PERSISTENCE_MODE_NAME,
     MAX_RUN_WAIT_SEC,
     STREAMING_MODE_NAME,
+    InputGenerator,
+    PStoragePath,
     generate_next_input,
     get_pw_program_run_time,
     start_pw_computation,
@@ -151,6 +155,17 @@ def test_run_with_a_failing_process_is_given_up_on_promptly(
     )
 
 
+def snapshot_cache_exists(root):
+    def handle_walk_error(error):
+        if not isinstance(error, FileNotFoundError):
+            raise error
+
+    return any(
+        "snapshot.sqlite3" in files
+        for _, _, files in os.walk(root, onerror=handle_walk_error)
+    )
+
+
 def test_killed_process_does_not_leave_snapshot_caches(tmp_path, monkeypatch, port):
     monkeypatch.setenv("TMPDIR", str(tmp_path))
     inputs_path = tmp_path / "inputs"
@@ -169,7 +184,7 @@ def test_killed_process_does_not_leave_snapshot_caches(tmp_path, monkeypatch, po
     )
     try:
         deadline = time.monotonic() + 30
-        while not list(tmp_path.rglob("snapshot.sqlite3")):
+        while not snapshot_cache_exists(tmp_path):
             assert not process_group.dead_processes(), "the pipeline exited early"
             assert time.monotonic() < deadline, "the snapshot cache was not created"
             time.sleep(0.1)
@@ -178,4 +193,87 @@ def test_killed_process_does_not_leave_snapshot_caches(tmp_path, monkeypatch, po
 
     # SIGKILL bypasses the engine's TempDir destructor. The harness must remove
     # these disposable caches after reaping the process, before the next run.
-    assert not list(tmp_path.rglob("snapshot.sqlite3"))
+    assert not snapshot_cache_exists(tmp_path)
+
+
+def test_input_generator_waits_for_correctness_check(tmp_path, monkeypatch):
+    started = threading.Event()
+    finished = threading.Event()
+
+    def generate(*args, **kwargs):
+        started.set()
+        finished.set()
+
+    monkeypatch.setattr(base, "generate_next_input", generate)
+    generator = InputGenerator(tmp_path, 1, 1, 0, 1, 1)
+    with generator.input_lock:
+        generator.start()
+        assert not started.wait(0.1)
+    assert finished.wait(5)
+    generator.stop()
+
+
+def test_fs_storage_cleanup_when_interrupted_before_creation(tmp_path):
+    with PStoragePath(FS_STORAGE_NAME, tmp_path):
+        pass
+
+
+def test_snapshot_cache_scan_tolerates_disappearing_directory(tmp_path, monkeypatch):
+    disappearing = tmp_path / "disappearing"
+    disappearing.mkdir()
+    stable = tmp_path / "stable"
+    stable.mkdir()
+    (stable / "snapshot.sqlite3").touch()
+    real_scandir = os.scandir
+
+    def scandir(path):
+        if not isinstance(path, int) and os.fspath(path) == str(disappearing):
+            raise FileNotFoundError(path)
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    assert snapshot_cache_exists(tmp_path)
+
+
+def test_recovery_checks_only_complete_generated_inputs(tmp_path, monkeypatch):
+    generation_started = threading.Event()
+    finish_generation = threading.Event()
+    generation_finished = threading.Event()
+    checks = []
+    timers = []
+
+    def generate(*args, **kwargs):
+        generation_started.set()
+        assert finish_generation.wait(5)
+        generation_finished.set()
+
+    def terminate(**kwargs):
+        assert generation_started.wait(5)
+        timer = threading.Timer(0.2, finish_generation.set)
+        timers.append(timer)
+        timer.start()
+
+    def check(*args, **kwargs):
+        checks.append(generation_finished.is_set())
+
+    monkeypatch.setattr(base, "generate_next_input", generate)
+    monkeypatch.setattr(base, "run_pw_program_suddenly_terminate", terminate)
+    monkeypatch.setattr(base, "check_output_correctness", check)
+    monkeypatch.setattr(base, "get_pw_program_run_time", lambda **kwargs: 0)
+    try:
+        base.do_test_failure_recovery(
+            n_backfilling_runs=1,
+            n_threads=1,
+            n_processes=1,
+            tmp_path=tmp_path,
+            min_work_time=0.01,
+            max_work_time=0.01,
+            pstorage_type=FS_STORAGE_NAME,
+            persistence_mode=INPUT_PERSISTENCE_MODE_NAME,
+            first_port=0,
+        )
+    finally:
+        finish_generation.set()
+        for timer in timers:
+            timer.join()
+    assert checks == [True, True]

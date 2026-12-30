@@ -20,7 +20,7 @@ use pathway_engine::connectors::data_storage::scanner::FilesystemScanner;
 use pathway_engine::connectors::data_storage::sharding::ShardSelector;
 use pathway_engine::connectors::data_storage::{
     ConnectorMode, DataEventType, ReadError, ReadMethod, ReadResult, Reader, ReaderBuilder,
-    ReaderContext,
+    ReaderContext, StopSignal,
 };
 use pathway_engine::connectors::data_tokenize::{BufReaderTokenizer, CsvTokenizer};
 use pathway_engine::connectors::posix_like::PosixLikeReader;
@@ -121,6 +121,7 @@ pub fn full_cycle_read(
         &wakeup,
         &reporter,
         None,
+        &StopSignal::default(),
     );
     // Batched rows are looked at message by message, like the plain ones.
     let result: Vec<Entry> = get_entries_in_receiver(receiver)
@@ -442,7 +443,12 @@ pub fn new_filesystem_reader(
     object_pattern: &str,
     is_persisted: bool,
 ) -> Result<PosixLikeReader, ReadError> {
-    let scanner = FilesystemScanner::new(path, object_pattern, ShardSelector::new(0, 1))?;
+    let scanner = FilesystemScanner::new(
+        path,
+        object_pattern,
+        ShardSelector::new(0, 1),
+        streaming_mode,
+    )?;
     let tokenizer = BufReaderTokenizer::new(read_method);
     PosixLikeReader::new(
         Box::new(scanner),
@@ -460,7 +466,12 @@ pub fn new_csv_filesystem_reader(
     object_pattern: &str,
     is_persisted: bool,
 ) -> Result<PosixLikeReader, ReadError> {
-    let scanner = FilesystemScanner::new(path, object_pattern, ShardSelector::new(0, 1))?;
+    let scanner = FilesystemScanner::new(
+        path,
+        object_pattern,
+        ShardSelector::new(0, 1),
+        streaming_mode,
+    )?;
     let tokenizer = CsvTokenizer::new(parser_builder);
     PosixLikeReader::new(
         Box::new(scanner),

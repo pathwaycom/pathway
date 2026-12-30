@@ -130,7 +130,7 @@ impl WeaviateWriter {
         let mut header_map = HeaderMap::new();
         header_map.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         if let Some(api_key) = api_key {
-            let mut value = HeaderValue::from_str(&format!("Bearer {api_key}"))
+            let mut value = HeaderValue::from_bytes(format!("Bearer {api_key}").as_bytes())
                 .map_err(|e| WeaviateError::ClientBuild(e.to_string()))?;
             value.set_sensitive(true);
             header_map.insert(AUTHORIZATION, value);
@@ -138,7 +138,7 @@ impl WeaviateWriter {
         for (name, value) in headers {
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|e| WeaviateError::ClientBuild(e.to_string()))?;
-            let value = HeaderValue::from_str(value)
+            let value = HeaderValue::from_bytes(value.as_bytes())
                 .map_err(|e| WeaviateError::ClientBuild(e.to_string()))?;
             header_map.insert(name, value);
         }
@@ -442,5 +442,57 @@ impl Writer for WeaviateWriter {
 
     fn name(&self) -> String {
         "WeaviateWriter".to_string()
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use std::collections::HashMap;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    use super::WeaviateWriter;
+
+    #[test]
+    fn custom_header_keeps_its_utf8_bytes_on_the_wire() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 1024];
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let count = stream.read(&mut buffer).unwrap();
+                assert_ne!(count, 0);
+                request.extend_from_slice(&buffer[..count]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            request
+        });
+        let headers = HashMap::from([("x-example".to_owned(), "café".to_owned())]);
+        WeaviateWriter::new(
+            &format!("http://{address}"),
+            "Example".to_owned(),
+            None,
+            None,
+            vec![],
+            None,
+            &headers,
+            1,
+            1,
+        )
+        .unwrap();
+        let request = server.join().unwrap();
+        let expected = "x-example: café\r\n".as_bytes();
+        assert!(request
+            .windows(expected.len())
+            .any(|bytes| bytes == expected));
     }
 }

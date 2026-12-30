@@ -16,6 +16,7 @@ from pathway.internals.trace import trace_user_frame
 from pathway.io._utils import (
     DurationLike,
     as_duration_seconds,
+    explore_schema,
     internal_connector_mode,
     read_schema,
 )
@@ -192,7 +193,7 @@ def read(
     host: str,
     auth: ElasticSearchAuth,
     index_name: str,
-    schema: type[Schema],
+    schema: type[Schema] | None = None,
     *,
     timestamp_column: str,
     id_column: str,
@@ -243,6 +244,13 @@ def read(
     anything that was already emitted. The ``name`` parameter is required when using
     persistence so the engine can match the connector to its saved state.
 
+    Nested ``pw.Schema`` annotations validate objects in document ``_source``
+    fields, apply defaults, and provide typed dot and bracket access. Containers
+    remain ``pw.Json``. Missing nested fields require defaults, including optional
+    fields; explicit nulls never select defaults. See the
+    `nested-schema guide </developers/user-guide/connect/schema/#nested-json-schemas-and-field-access>`_
+    for supported types and JSON encodings.
+
     Args:
         host: The host and port on which the Elasticsearch server works, e.g.
             ``"http://localhost:9200"``.
@@ -251,7 +259,21 @@ def read(
         schema: Schema of the resulting table. Column names must match the field names in
             the Elasticsearch documents. Both ``timestamp_column`` and ``id_column`` must
             be present. Do not declare a primary key in the schema — the connector keys
-            the table by ``id_column``.
+            the table by ``id_column``. If omitted, the schema is deduced from the
+            index mapping when the table is constructed: every top-level field becomes
+            a column. ``keyword``, ``text``, ``ip`` and other string fields become
+            ``str``; integer fields become ``int``; floating-point fields become
+            ``float``; ``boolean`` becomes ``bool``; ``binary`` becomes ``bytes``;
+            ``dense_vector`` becomes ``list[float]``; ``date`` fields keep the value
+            stored in the document (a string or a number) and are deduced as
+            ``typing.Any``; objects, nested documents and the remaining field types
+            become ``pw.Json``. Since a document may omit any field, every column
+            except ``timestamp_column`` and ``id_column`` is optional and defaults to
+            ``None``. A field holding an array of values requires an explicit
+            schema that declares it as a ``list``. When ``index_name`` matches
+            several indices, a field mapped differently in two of them makes the
+            deduction fail. The deduced schema is logged, so it can be copied into
+            the code. Persistence and multi-process runs require an explicit schema.
         timestamp_column: Name of the numeric column recording when each row was written
             or last updated. Used to order and watermark the polled rows.
         id_column: Name of the unique, sortable identifier column. Used to deduplicate the
@@ -305,24 +327,38 @@ def read(
     ...     id_column="doc_id",
     ...     max_transaction_duration=datetime.timedelta(minutes=5),
     ... )
+
+    For documents such as
+    ``{"doc_id": "order-1", "ts": 1793700000000, "payload": {"price": 12.5, "content": "AQI="}}``,
+    declare a nested payload schema. ``content`` is a base64-encoded byte string;
+    the missing ``currency`` receives its default.
+
+    >>> class Payload(pw.Schema):
+    ...     price: float
+    ...     content: bytes
+    ...     currency: str = pw.column_definition(default_value="USD")
+    >>> class NestedInput(pw.Schema):
+    ...     doc_id: str
+    ...     ts: int
+    ...     payload: Payload
+    >>> table = pw.io.elasticsearch.read(
+    ...     "http://localhost:9200",
+    ...     pw.io.elasticsearch.ElasticSearchAuth.basic("admin", "admin"),
+    ...     "orders", schema=NestedInput, timestamp_column="ts", id_column="doc_id",
+    ...     max_transaction_duration=300, mode="static",
+    ... )
+    >>> result = table.select(
+    ...     price=table.payload.price,
+    ...     content=table.payload.content,
+    ...     currency=table.payload.currency,
+    ... )
+
+    The selected columns have types ``float``, ``bytes``, and ``str``.
+    Invalid nested values become error values with the full field path in the
+    diagnostic; ``table.remove_errors()`` discards affected rows.
     """
 
     _check_entitlements("elasticsearch")
-
-    column_names = schema.column_names()
-    if timestamp_column not in column_names:
-        raise ValueError(
-            f"timestamp_column {timestamp_column!r} is not present in the schema"
-        )
-    if id_column not in column_names:
-        raise ValueError(f"id_column {id_column!r} is not present in the schema")
-    if schema.primary_key_columns():
-        raise ValueError(
-            "Defining a primary key in the schema is not supported for "
-            "pw.io.elasticsearch.read. The connector keys the resulting table by "
-            "id_column. If you need to reindex the table by a different column, use "
-            "pw.Table.with_id_from() after reading."
-        )
 
     max_transaction_duration_ms = round(
         as_duration_seconds(max_transaction_duration, "max_transaction_duration") * 1000
@@ -346,7 +382,28 @@ def read(
             read_batch_size=read_batch_size,
             poll_interval_ms=poll_interval_ms,
         ),
+        deduced_schema=schema is None,
     )
+    if schema is None:
+        schema = explore_schema(
+            data_storage,
+            source_description=f"the Elasticsearch index {index_name!r}",
+        )
+
+    column_names = schema.column_names()
+    if timestamp_column not in column_names:
+        raise ValueError(
+            f"timestamp_column {timestamp_column!r} is not present in the schema"
+        )
+    if id_column not in column_names:
+        raise ValueError(f"id_column {id_column!r} is not present in the schema")
+    if schema.primary_key_columns():
+        raise ValueError(
+            "Defining a primary key in the schema is not supported for "
+            "pw.io.elasticsearch.read. The connector keys the resulting table by "
+            "id_column. If you need to reindex the table by a different column, use "
+            "pw.Table.with_id_from() after reading."
+        )
 
     schema, api_schema = read_schema(schema)
     # The connector keys the table by id_column regardless of the schema's primary

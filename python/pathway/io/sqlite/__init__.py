@@ -16,6 +16,7 @@ from pathway.internals.table_io import table_from_datasource
 from pathway.internals.trace import trace_user_frame
 from pathway.io._utils import (
     SNAPSHOT_OUTPUT_TABLE_TYPE,
+    explore_schema,
     get_column_index,
     init_mode_from_str,
     read_schema,
@@ -43,7 +44,7 @@ def _reject_directory_path(path_str: str) -> None:
 def read(
     path: PathLike | str,
     table_name: str,
-    schema: type[Schema],
+    schema: type[Schema] | None = None,
     *,
     autocommit_duration_ms: int | None = 1500,
     name: str | None = None,
@@ -125,6 +126,14 @@ def read(
     resumed from a Pathway Live Data Framework snapshot. Enabling ``pw.persistence.Config``
     against such a pipeline raises ``ValueError`` at startup.
 
+    Nested ``pw.Schema`` annotations validate JSON-valued columns and provide
+    typed dot and bracket access while the containers remain ``pw.Json``.
+    Encoded leaves use JSON representations, such as base64 strings for bytes.
+    Missing nested fields require defaults, including optional fields; explicit
+    nulls never use defaults. See the
+    `schema guide </developers/user-guide/connect/schema/#nested-json-schemas-and-field-access>`_
+    for supported types and examples.
+
     Args:
         path: Path to the database file. If the path resolves to an
             existing directory (directly or via a symlink), a
@@ -135,7 +144,20 @@ def read(
             table created as ``users``.
         schema: Pathway Live Data Framework schema. Optionally annotate one or more
             columns with ``pw.column_definition(primary_key=True)`` to
-            drive row-identity tracking (see above).
+            drive row-identity tracking (see above). If omitted, the schema is
+            deduced from the table's declared column types when the table is
+            constructed. SQLite doesn't enforce these types, so the deduction
+            follows SQLite's type affinity rules: a type containing ``INT``
+            becomes ``int``; ``CHAR``, ``CLOB`` or ``TEXT``, ``str``; ``BLOB``,
+            ``bytes``; ``REAL``, ``FLOA`` or ``DOUB``, as well as ``NUMERIC`` and
+            ``DECIMAL``, ``float``. ``BOOLEAN`` becomes ``bool``, ``DATETIME`` and
+            ``TIMESTAMP`` become ``pw.DateTimeNaive``, and ``JSON`` becomes
+            ``pw.Json``. A column with no declared type, or with a type implying
+            no storage class (e.g. ``DATE``), is deduced as ``typing.Any``, with a
+            warning. Columns without ``NOT NULL`` become optional, and the columns
+            of the table's ``PRIMARY KEY`` are marked as primary keys; a table
+            without one is tracked by its implicit row id. The deduced schema is
+            logged, so it can be copied into the code.
         autocommit_duration_ms: The maximum time between two commits. Every
             autocommit_duration_ms milliseconds, the updates received by the connector are
             committed and pushed into Pathway Live Data Framework's computation graph.
@@ -148,17 +170,52 @@ def read(
 
     Returns:
         Table: The table read.
+
+    Example:
+
+    Create the source table in ``orders.db`` using SQLite:
+
+    .. code-block:: sql
+
+        CREATE TABLE orders (key INTEGER PRIMARY KEY, payload TEXT);
+        INSERT INTO orders VALUES (1, '{"price": 12.5, "content": "AQI="}');
+
+    Read its JSON-text column with a nested schema. The reader continues polling
+    for changes; the database must exist before running the pipeline.
+
+    >>> import pathway as pw
+    >>> class Payload(pw.Schema):
+    ...     price: float
+    ...     content: bytes
+    ...     currency: str = pw.column_definition(default_value="USD")
+    >>> class NestedInput(pw.Schema):
+    ...     key: int = pw.column_definition(primary_key=True)
+    ...     payload: Payload
+    >>> table = pw.io.sqlite.read("orders.db", table_name="orders", schema=NestedInput)
+    >>> result = table.select(
+    ...     price=table.payload.price,
+    ...     content=table.payload.content,
+    ...     currency=table.payload.currency,
+    ... )
+
+    ``table.payload`` remains ``pw.Json``; the selected columns have types
+    ``float``, ``bytes`` and ``str``. No ``.as_float()`` conversion is needed.
     """
     path_str = fspath(path)
     _reject_directory_path(path_str)
-    schema, api_schema = read_schema(schema)
 
     data_storage = api.DataStorage(
         storage_type="sqlite",
         path=path_str,
         table_name=table_name,
         mode=api.ConnectorMode.STREAMING,
+        deduced_schema=schema is None,
     )
+    if schema is None:
+        schema = explore_schema(
+            data_storage, source_description=f"the SQLite table {table_name!r}"
+        )
+    schema, api_schema = read_schema(schema)
     data_format = api.DataFormat(
         format_type="transparent",
         **api_schema,

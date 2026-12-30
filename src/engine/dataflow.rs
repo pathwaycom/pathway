@@ -19,7 +19,7 @@ mod windows;
 
 use crate::connectors::adaptors::{InputAdaptor, UpsertSession};
 use crate::connectors::data_format::{Formatter, FormatterContext, Parser};
-use crate::connectors::data_storage::{ReaderBuilder, Writer};
+use crate::connectors::data_storage::{ReaderBuilder, StopSignal, Writer};
 use crate::connectors::monitoring::{ConnectorMonitor, OutputConnectorStats};
 use crate::connectors::synchronization::{
     ConnectorGroupDescriptor, ConnectorSynchronizer, SharedConnectorSynchronizer,
@@ -88,7 +88,7 @@ use differential_dataflow::{Collection, ExchangeData};
 use hyperloglogplus::{HyperLogLog, HyperLogLogPlus};
 use id_arena::Arena;
 use itertools::{chain, process_results, Itertools};
-use log::{error, info};
+use log::{error, info, warn};
 use ndarray::ArrayD;
 use once_cell::unsync::OnceCell;
 use persist::{
@@ -737,6 +737,7 @@ struct DataflowGraphInner<S: MaybeTotalScope> {
     flushers: Vec<Box<dyn FnMut() -> SystemTime>>,
     pollers: Vec<Poller>,
     connector_threads: Vec<JoinHandle<()>>,
+    interruptible_connector_threads: Vec<(JoinHandle<()>, StopSignal)>,
     connector_monitors: Vec<Rc<RefCell<ConnectorMonitor>>>,
     error_reporter: ErrorReporter,
     input_probe: ProbeHandle<S::Timestamp>,
@@ -1226,6 +1227,7 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
             flushers: Vec::new(),
             pollers: Vec::new(),
             connector_threads: Vec::new(),
+            interruptible_connector_threads: Vec::new(),
             connector_monitors: Vec::new(),
             error_reporter,
             input_probe: ProbeHandle::new(),
@@ -1337,38 +1339,68 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
         Ok(())
     }
 
-    fn make_output_keys_match_input_keys(
+    /// Appends to `output` the rows that a join left out, as `[row, Error]`,
+    /// reporting each of them: a pointer with no target row, or a key of the
+    /// new universe with no row in the table it overrides.
+    ///
+    /// `missing` are the lookup keys of those rows, with any multiplicity,
+    /// as the difference of the keys that went into the join and the keys
+    /// that came out: it consolidates `(Key, ())` updates, a `u128`
+    /// comparison per row and no clone. The former difference of full rows
+    /// compared and cloned every row of the table for every update, which
+    /// in an iterative pipeline is the whole table per step. The missing
+    /// rows themselves (normally none) are read from `rows`, an arrangement
+    /// the caller already has, so nothing new is retained.
+    fn fill_in_missing_rows<V>(
         &self,
-        input_values: &Values<S>,
-        output_collection: &Collection<S, (Key, Value)>,
+        output: &Collection<S, (Key, Value)>,
+        missing: &Collection<S, Key>,
+        rows: &ArrangedByKey<S, Key, V>,
+        row_of: impl Fn(&Key, &V) -> (Key, Value) + 'static,
         trace: Arc<Trace>,
-    ) -> Result<Collection<S, (Key, Value)>> {
-        let leftover_values = input_values.concat(
-            &output_collection
-                .map_named(
-                    "restrict_or_override_table_universe::compare",
-                    |(key, values)| {
-                        (
-                            key,
-                            values.as_tuple().expect("values should be a tuple")[0].clone(),
-                        )
-                    },
-                )
-                .negate(),
-        );
+    ) -> Result<Collection<S, (Key, Value)>>
+    where
+        V: ExchangeData,
+    {
+        let missing_arranged: ArrangedBySelf<S, Key> =
+            missing.arrange_named("fill_in_missing_rows::missing");
+        let missing_distinct: ArrangedBySelf<S, Key> = missing_arranged
+            .distinct()
+            .arrange_named("fill_in_missing_rows::distinct");
         let error_logger = self.create_error_logger()?;
-        Ok(
-            output_collection.concat(&leftover_values.consolidate().map_named(
-                "restrict_or_override_table_universe::fill",
-                move |(key, new_values)| {
+        let filled = missing_distinct.join_core(rows, move |lookup_key, (), row| {
+            once(row_of(lookup_key, row))
+        });
+        // Restored missing rows initialize the join state, but must not be
+        // reported as new errors. Use the wrapper directly to avoid allocating
+        // another persistent state id and changing existing snapshot names.
+        let filled: Collection<S, (Key, Value)> = if self
+            .persistence_wrapper
+            .get_persistence_config()
+            .is_some_and(|config| {
+                matches!(config.persistence_mode, PersistenceMode::OperatorPersisting)
+            }) {
+            self.persistence_wrapper
+                .filter_out_persisted(filled.into())
+                .into()
+        } else {
+            filled
+        };
+        // `join_core` may emit an update and its retraction at the same time,
+        // e.g. when a key stops being missing while its row changes. Report
+        // only the net updates, so that each logged error is one that a
+        // consolidated output carries. Normally empty, so this costs nothing.
+        let filled =
+            filled
+                .consolidate()
+                .map_named("fill_in_missing_rows::fill", move |(key, values)| {
                     error_logger.log_error_with_trace(
                         DataError::KeyMissingInOutputTable(key).into(),
                         &trace,
                     );
-                    (key, Value::from([new_values, Value::Error].as_slice()))
-                },
-            )),
-        )
+                    (key, Value::from([values, Value::Error]))
+                });
+        Ok(output.concat(&filled))
     }
 
     fn static_universe(&mut self, keys: Vec<Key>) -> Result<UniverseHandle> {
@@ -2160,6 +2192,7 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
         original_table_handle: TableHandle,
         new_table_handle: TableHandle,
         same_universes: bool,
+        check_keys: bool,
         table_properties: Arc<TableProperties>,
     ) -> Result<TableHandle> {
         let original_values_arranged =
@@ -2169,23 +2202,44 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
             .tables
             .get(original_table_handle)
             .ok_or(Error::InvalidTableHandle)?;
-        let new_table = self
-            .tables
-            .get(new_table_handle)
-            .ok_or(Error::InvalidTableHandle)?;
 
-        let result = new_values_arranged
-            .join_core(&original_values_arranged, |key, new_values, orig_values| {
-                once((
-                    *key,
-                    Value::from([new_values.clone(), orig_values.clone()].as_slice()),
-                ))
-            })
-            .filter_out_persisted(&mut self.persistence_wrapper)?;
+        let result = new_values_arranged.join_core(
+            &original_values_arranged,
+            |key, new_values, orig_values| {
+                once((*key, Value::from([new_values.clone(), orig_values.clone()])))
+            },
+        );
+
+        if !check_keys {
+            // The caller guarantees equal universes, so there is nothing to check.
+            let result = result.filter_out_persisted(&mut self.persistence_wrapper)?;
+            return Ok(self
+                .tables
+                .alloc(Table::from_collection(result).with_properties(table_properties)));
+        }
 
         let trace = table_properties.trace();
-        let result =
-            self.make_output_keys_match_input_keys(new_table.values(), &result, trace.clone())?;
+        // A key of the new universe with no row in the original table. Keys
+        // only: a value change cancels out in the arrangement, so only
+        // changes of the key sets reach the check. Derived from the persisted
+        // arrangements, so restored state is included.
+        let new_keys: ArrangedBySelf<S, Key> = new_values_arranged
+            .as_collection(|key, _values| *key)
+            .arrange_named("restrict_or_override_table_universe::new_keys");
+        let matched_keys =
+            new_keys.join_core(&original_values_arranged, |key, (), _values| once(*key));
+        let missing_keys = new_keys
+            .as_collection(|key, ()| *key)
+            .concat(&matched_keys.negate());
+        let result = self
+            .fill_in_missing_rows(
+                &result,
+                &missing_keys,
+                &new_values_arranged,
+                |key, new_values| (*key, new_values.clone()),
+                trace.clone(),
+            )?
+            .filter_out_persisted(&mut self.persistence_wrapper)?;
 
         if !self.ignore_asserts && same_universes {
             self.assert_input_keys_match_output_keys(original_table.keys(), &result, trace)?;
@@ -2712,47 +2766,60 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
                 )
                 .maybe_persist(self, "ix")?
                 .arrange();
-            valued_to_keys_arranged.join_core(
-                &to_ix_table_values_arranged,
-                |_source_key, result_key, to_ix_row| once((*result_key, to_ix_row.clone())),
-            )
+            valued_to_keys_arranged
+                .join_core(
+                    &to_ix_table_values_arranged,
+                    |_source_key, result_key, to_ix_row| once((*result_key, to_ix_row.clone())),
+                )
+                .filter_out_persisted(&mut self.persistence_wrapper)?
         } else {
             let values_to_keys_arranged: ArrangedByKey<S, Key, (Key, Value)> =
                 values_to_keys.maybe_persist(self, "ix")?.arrange();
-            values_to_keys_arranged.join_core(
+            let joined = values_to_keys_arranged.join_core(
                 &to_ix_table_values_arranged,
                 |_source_key, (result_key, result_row), to_ix_row| {
                     once((
                         *result_key,
-                        Value::from([result_row.clone(), to_ix_row.clone()].as_slice()),
+                        Value::from([result_row.clone(), to_ix_row.clone()]),
                     ))
                 },
-            )
-        }
-        .filter_out_persisted(&mut self.persistence_wrapper)?;
+            );
+            // A pointer with no target row. Pointers are arranged by
+            // themselves, one entry per pointer with its row count, and
+            // matched against the target table: a changed key row cancels out
+            // in the arrangement, and a changed target row is one lookup and
+            // one update weighted by the count, not one per row pointing to
+            // it. Derived from the persisted arrangements, so restored state
+            // is included.
+            let used_pointers: ArrangedBySelf<S, Key> = values_to_keys_arranged
+                .as_collection(|pointer, _row| *pointer)
+                .arrange_named("ix::used_pointers");
+            let matched_pointers = used_pointers
+                .join_core(&to_ix_table_values_arranged, |pointer, (), _row| {
+                    once(*pointer)
+                });
+            let missing_pointers = used_pointers
+                .as_collection(|pointer, ()| *pointer)
+                .concat(&matched_pointers.negate());
+            self.fill_in_missing_rows(
+                &joined,
+                &missing_pointers,
+                &values_to_keys_arranged,
+                |_pointer, (key, values)| (*key, values.clone()),
+                table_properties.trace(),
+            )?
+            .filter_out_persisted(&mut self.persistence_wrapper)?
+        };
         let new_table = match ix_key_policy {
             IxKeyPolicy::ForwardNone => {
                 let none_keys =
                     key_table_extracted.flat_map(move |(key, (values, value))| match value {
-                        Value::None => Some((key, Value::from([values, Value::None].as_slice()))),
+                        Value::None => Some((key, Value::from([values, Value::None]))),
                         _ => None,
                     });
                 new_table.concat(&none_keys)
             }
             _ => new_table,
-        };
-        let new_table = if ix_key_policy == IxKeyPolicy::SkipMissing {
-            new_table
-        } else {
-            let key_table = self
-                .tables
-                .get(key_handle)
-                .ok_or(Error::InvalidTableHandle)?;
-            self.make_output_keys_match_input_keys(
-                key_table.values(),
-                &new_table,
-                table_properties.trace(),
-            )?
         };
 
         Ok(self
@@ -3361,10 +3428,7 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
                     };
                     if let Some(is_upsert) = is_upsert {
                         result.push((
-                            (
-                                key,
-                                Value::from([values, Value::Bool(is_upsert)].as_slice()),
-                            ),
+                            (key, Value::from([values, Value::Bool(is_upsert)])),
                             time.clone(),
                             DIFF_INSERTION,
                         ));
@@ -3852,6 +3916,7 @@ where
 }
 
 impl<S: MaybeTotalScope> DataflowGraphInner<S> {
+    #[allow(clippy::too_many_lines)]
     fn group_by_table(
         &mut self,
         table_handle: TableHandle,
@@ -3881,24 +3946,33 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
         let error_logger = self.create_error_logger()?;
         let trace = table_properties.trace();
         let with_new_key = table.values().flat_map(move |(key, values)| {
-            let new_key_parts: Vec<Value> = grouping_columns_paths
-                .iter()
-                .map(|path| path.extract(&key, &values))
-                .collect::<Result<_>>()
-                .unwrap_with_reporter(&error_reporter_1);
-            let new_key = if new_key_parts.contains(&Value::Error) {
-                error_logger.log_error_with_trace(DataError::ErrorInGroupby.into(), &trace);
-                None
-            } else if set_id {
-                Some(
-                    new_key_parts
-                        .first()
-                        .unwrap()
-                        .as_pointer()
-                        .unwrap_with_reporter(&error_reporter_1),
-                )
+            let new_key = if set_id {
+                // The single grouping column is the group's pointer itself:
+                // no key parts to gather and hash.
+                let part = grouping_columns_paths[0]
+                    .extract(&key, &values)
+                    .unwrap_with_reporter(&error_reporter_1);
+                if matches!(part, Value::Error) {
+                    error_logger.log_error_with_trace(DataError::ErrorInGroupby.into(), &trace);
+                    None
+                } else {
+                    Some(part.as_pointer().unwrap_with_reporter(&error_reporter_1))
+                }
             } else {
-                Some(shard_policy.generate_key(&new_key_parts))
+                let new_key_parts: Vec<Value> = grouping_columns_paths
+                    .iter()
+                    .map(|path| path.extract(&key, &values))
+                    .collect::<Result<_>>()
+                    .unwrap_with_reporter(&error_reporter_1);
+                if new_key_parts
+                    .iter()
+                    .any(|part| matches!(part, Value::Error))
+                {
+                    error_logger.log_error_with_trace(DataError::ErrorInGroupby.into(), &trace);
+                    None
+                } else {
+                    Some(shard_policy.generate_key(&new_key_parts))
+                }
             };
             Some((key, new_key?, values))
         });
@@ -3914,7 +3988,9 @@ impl<S: MaybeTotalScope> DataflowGraphInner<S> {
                         .map(|path| path.extract(&key, &values))
                         .try_collect()
                         .unwrap_with_reporter(&error_reporter_2);
-                    if new_values.contains(&Value::Error) && data.skip_errors {
+                    if data.skip_errors
+                        && new_values.iter().any(|value| matches!(value, Value::Error))
+                    {
                         None
                     } else {
                         Some((key, new_key, new_values))
@@ -4240,7 +4316,12 @@ impl<S: MaybeTotalScope<MaybeTotalTimestamp = Timestamp>> DataflowGraphInner<S> 
             )?;
 
             self.pollers.push(state.poller);
-            self.connector_threads.push(state.input_thread_handle);
+            if let Some(stop_signal) = state.stop_signal {
+                self.interruptible_connector_threads
+                    .push((state.input_thread_handle, stop_signal));
+            } else {
+                self.connector_threads.push(state.input_thread_handle);
+            }
             if let Some(persistent_id) = persistent_id {
                 // If there is a persistent id, there's also a persistent storage
                 // It is checked in the beginning of the method
@@ -4659,7 +4740,9 @@ impl<S: MaybeTotalScope<MaybeTotalTimestamp = Timestamp>> DataflowGraphInner<S> 
         } = callbacks;
         let wrapper_2 = wrapper.clone();
 
-        let output_connector_id = self.connector_threads.len() - self.connector_monitors.len();
+        let output_connector_id = self.connector_threads.len()
+            + self.interruptible_connector_threads.len()
+            - self.connector_monitors.len();
         let stats_name = unique_name.unwrap_or(format!("subscribe-{output_connector_id}"));
         let mut stats = OutputConnectorStats::new(stats_name);
 
@@ -6262,12 +6345,14 @@ impl<S: MaybeTotalScope> Graph for InnerDataflowGraph<S> {
         original_table_handle: TableHandle,
         new_table_handle: TableHandle,
         same_universes: bool,
+        check_keys: bool,
         table_properties: Arc<TableProperties>,
     ) -> Result<TableHandle> {
         self.0.borrow_mut().restrict_or_override_table_universe(
             original_table_handle,
             new_table_handle,
             same_universes,
+            check_keys,
             table_properties,
         )
     }
@@ -6957,12 +7042,14 @@ impl<S: MaybeTotalScope<MaybeTotalTimestamp = Timestamp>> Graph for OuterDataflo
         original_table_handle: TableHandle,
         new_table_handle: TableHandle,
         same_universes: bool,
+        check_keys: bool,
         table_properties: Arc<TableProperties>,
     ) -> Result<TableHandle> {
         self.0.borrow_mut().restrict_or_override_table_universe(
             original_table_handle,
             new_table_handle,
             same_universes,
+            check_keys,
             table_properties,
         )
     }
@@ -7398,6 +7485,39 @@ impl<S: MaybeTotalScope<MaybeTotalTimestamp = Timestamp>> Graph for OuterDataflo
     }
 }
 
+/// The longest an aborted run waits for interrupted readers to stop.
+const INTERRUPTED_READERS_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Stops the reader threads that have a stop signal and waits for them, so
+/// that none of them keeps its connections open or still uses the interpreter
+/// once the run has returned to Python.
+fn stop_interruptible_connector_threads(threads: Vec<(JoinHandle<()>, StopSignal)>) {
+    let handles: Vec<_> = threads
+        .into_iter()
+        .map(|(handle, stop_signal)| {
+            stop_signal.stop();
+            handle
+        })
+        .collect();
+    // A reader may be blocked somewhere the signal can't reach (e.g. in a call
+    // to its source that can't be woken): don't let it hang the shutdown.
+    let deadline = Instant::now() + INTERRUPTED_READERS_STOP_TIMEOUT;
+    while handles.iter().any(|handle| !handle.is_finished()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for handle in handles {
+        if handle.is_finished() {
+            // A panic of the reader has already been reported to the run.
+            let _ = handle.join();
+        } else {
+            warn!(
+                "Connector thread {:?} did not stop in {INTERRUPTED_READERS_STOP_TIMEOUT:?}",
+                handle.thread().name().unwrap_or_default()
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)] // XXX
 #[allow(clippy::too_many_arguments)] // XXX
 pub fn run_with_new_dataflow_graph<R, R2>(
@@ -7465,6 +7585,7 @@ where
                 mut flushers,
                 mut pollers,
                 connector_threads,
+                interruptible_connector_threads,
                 connector_monitors,
                 input_probe,
                 output_probe,
@@ -7491,7 +7612,22 @@ where
                     telemetry_config.clone(),
                     graph.worker_index(),
                 );
-                let res = logic(&graph).unwrap_with_reporter(&error_reporter);
+                let res = match catch_unwind(AssertUnwindSafe(|| {
+                    logic(&graph).unwrap_with_reporter(&error_reporter)
+                })) {
+                    Ok(res) => res,
+                    Err(panic_payload) => {
+                        // The readers built before the failure are running
+                        // already: stop them as an aborted run does.
+                        let mut inner = graph.0.borrow_mut();
+                        drop(std::mem::take(&mut inner.pollers));
+                        stop_interruptible_connector_threads(std::mem::take(
+                            &mut inner.interruptible_connector_threads,
+                        ));
+                        drop(inner);
+                        resume_unwind(panic_payload);
+                    }
+                };
                 let stats_monitor_local = if graph.worker_index() == 0 {
                     let mut stats_monitor = stats_monitor.lock().unwrap();
                     std::mem::take(&mut *stats_monitor)
@@ -7508,6 +7644,7 @@ where
                     graph.flushers,
                     graph.pollers,
                     graph.connector_threads,
+                    graph.interruptible_connector_threads,
                     graph.connector_monitors,
                     graph.input_probe,
                     graph.output_probe,
@@ -7521,7 +7658,7 @@ where
 
             let mut workload_tracker = WorkloadTracker::new(workload_tracking_window);
             let mut seen_entries = 0;
-            loop {
+            let run_result = catch_unwind(AssertUnwindSafe(|| loop {
                 if failed.load(Ordering::SeqCst) {
                     resume_unwind(Box::new("other worker panicked"));
                 }
@@ -7610,9 +7747,20 @@ where
                         exit(EXIT_CODE_UPSCALE);
                     }
                 }
+            }));
+            if let Err(panic_payload) = run_result {
+                // Dropping the pollers disconnects the readers' channels, so
+                // that the readers stop instead of waiting to send more data.
+                drop(pollers);
+                stop_interruptible_connector_threads(interruptible_connector_threads);
+                resume_unwind(panic_payload);
             }
 
-            for connector_thread in connector_threads {
+            for connector_thread in connector_threads.into_iter().chain(
+                interruptible_connector_threads
+                    .into_iter()
+                    .map(|(handle, _)| handle),
+            ) {
                 connector_thread
                     .join()
                     .expect("connector thread should not panic");

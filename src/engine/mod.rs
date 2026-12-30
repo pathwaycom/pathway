@@ -12,6 +12,8 @@ pub mod report_error;
 pub mod value;
 pub use self::value::{Key, KeyImpl, ShardPolicy, Type, Value};
 
+pub mod json;
+
 pub mod reduce;
 pub use reduce::Reducer;
 
@@ -37,8 +39,10 @@ pub use expression::{
     StringExpression,
 };
 
+pub mod datetime_format;
 pub mod progress_reporter;
 pub mod time;
+pub use datetime_format::DateTimeFormat;
 pub use time::{DateTimeNaive, DateTimeUtc, Duration};
 
 pub mod frontier;

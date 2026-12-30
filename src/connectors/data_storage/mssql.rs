@@ -16,9 +16,10 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use crate::async_runtime::create_async_tokio_runtime;
 use crate::connectors::data_format::FormatterContext;
 use crate::connectors::data_storage::{
-    CommitPossibility, ConnectorMode, ConversionError, SqlQueryTemplate, TableContext,
+    CommitPossibility, ConnectorMode, ConversionError, SqlQueryTemplate, StopSignal, TableContext,
     TableWriterInitMode, ValuesMap,
 };
+use crate::connectors::exploration::ExploredField;
 use crate::connectors::metadata::MssqlMetadata;
 use crate::connectors::offset::{Offset, OffsetKey, OffsetValue, EMPTY_OFFSET};
 use crate::connectors::socket_guard::{connect_tcp_guarded, SilenceProfile, StallGuard};
@@ -41,25 +42,23 @@ const MAX_MSSQL_RETRIES: usize = 3;
 /// the same metadata locks.
 const MSSQL_ERR_DEADLOCK_VICTIM: u32 = 1205;
 
-/// Classify an MSSQL error as transient: only deadlock-victim (1205) and the
-/// kernel-level ephemeral-port exhaustion that surfaces inside tiberius's
-/// `connect(2)` as `EADDRNOTAVAIL` ("Cannot assign requested address").
-/// Everything else — auth failures, missing tables, syntax errors, persisted
-/// LSN out of retention — is permanent and propagates on the first attempt
-/// so callers see real bugs without backoff latency.
+/// Retry I/O failures and SQL Server deadlock victims (1205) with a fresh
+/// connection. Permanent errors such as TLS, authentication, missing tables,
+/// syntax errors and expired LSNs propagate without retry.
 fn is_transient_mssql(err: &MssqlError) -> bool {
     match err {
-        MssqlError::ConnectionFailed { reason } => {
-            reason.contains("Cannot assign requested address")
-        }
-        MssqlError::Driver(tiberius::error::Error::Server(token)) => {
-            token.code() == MSSQL_ERR_DEADLOCK_VICTIM
-        }
         // An I/O error means the connection itself broke — including the
         // socket guards declaring a silently dead flow (see
         // `crate::connectors::socket_guard`). A retry reconnects from
         // scratch, so it has a realistic chance of succeeding.
-        MssqlError::Driver(tiberius::error::Error::Io { .. }) => true,
+        // `classify_mssql_error` maps every I/O error to `ConnectionFailed`,
+        // so this is the only place where it can show up.
+        MssqlError::ConnectionFailed { reason } => {
+            matches!(reason, tiberius::error::Error::Io { .. })
+        }
+        MssqlError::Driver(tiberius::error::Error::Server(token)) => {
+            token.code() == MSSQL_ERR_DEADLOCK_VICTIM
+        }
         _ => false,
     }
 }
@@ -69,7 +68,16 @@ fn is_transient_read(err: &ReadError) -> bool {
 }
 
 fn is_transient_write(err: &WriteError) -> bool {
-    matches!(err, WriteError::Mssql(m) if is_transient_mssql(m))
+    match err {
+        // A lost connection during a flush can mean COMMIT succeeded but its
+        // acknowledgement was lost. Replaying the batch can duplicate rows.
+        // Preserve the existing pre-connect port-exhaustion retry only.
+        WriteError::Mssql(MssqlError::ConnectionFailed {
+            reason: tiberius::error::Error::Io { message, .. },
+        }) => message.contains("Cannot assign requested address"),
+        WriteError::Mssql(m) => is_transient_mssql(m),
+        _ => false,
+    }
 }
 
 type MssqlClient = Client<Compat<StallGuard<TcpStream>>>;
@@ -93,7 +101,7 @@ pub enum MssqlError {
         "failed to connect to SQL Server: {reason}; \
          verify the Server address and port in the connection string"
     )]
-    ConnectionFailed { reason: String },
+    ConnectionFailed { reason: tiberius::error::Error },
 
     /// SQL Server rejected the login credentials (SQL Server error 18456).
     ///
@@ -306,6 +314,26 @@ pub enum MssqlError {
          delete the persistence directory and restart to trigger a full table rescan"
     )]
     CdcLsnOutOfRetention,
+
+    /// Schema deduction found no table or view with the given name.
+    #[error(
+        "table or view {schema}.{table} was not found in the SQL Server database, so its \
+         schema cannot be deduced; check that table_name and schema_name are spelled correctly"
+    )]
+    DeductionTableNotFound { schema: String, table: String },
+
+    /// A column of the table has a type the reader cannot parse, so no schema
+    /// can be deduced for it.
+    #[error(
+        "column {column:?} of table {schema}.{table} has SQL Server type {column_type:?}, \
+         which pw.io.mssql.read cannot read; pass an explicit schema that omits this column"
+    )]
+    UnreadableColumnType {
+        schema: String,
+        table: String,
+        column: String,
+        column_type: String,
+    },
 }
 
 /// Wrap a SQL Server identifier in brackets, doubling any embedded `]`
@@ -343,6 +371,114 @@ pub fn config_from_connection_string(
     config.handshake_timeout(None);
     config.command_timeout(None);
     Ok(config)
+}
+
+/// The Pathway type the reader produces for a SQL Server column, as
+/// documented in the read-side type conversion table. `type_name` is the
+/// name of the column's system type, so that alias types (e.g. `sysname`)
+/// are deduced from their base types. `None` when the reader has no mapping
+/// for the type.
+fn deduced_column_type(type_name: &str) -> Option<Type> {
+    let type_ = match type_name {
+        "bit" => Type::Bool,
+        "tinyint" | "smallint" | "int" | "bigint" => Type::Int,
+        "real" | "float" | "decimal" | "numeric" => Type::Float,
+        "char" | "varchar" | "text" | "nchar" | "nvarchar" | "ntext" | "uniqueidentifier"
+        | "xml" => Type::String,
+        // `timestamp` is the system name of `rowversion`, an 8-byte binary.
+        "binary" | "varbinary" | "image" | "timestamp" => Type::Bytes,
+        "date" | "datetime" | "datetime2" | "smalldatetime" => Type::DateTimeNaive,
+        "datetimeoffset" => Type::DateTimeUtc,
+        "time" => Type::Duration,
+        _ => return None,
+    };
+    Some(type_)
+}
+
+/// Deduces the columns of a table or a view from the SQL Server catalog:
+/// the SQL Server half of `schema=None` in `pw.io.mssql.read`. The columns
+/// come in their declaration order, nullable columns become optional, and
+/// the columns of the table's primary key are marked as primary keys. A
+/// column of a type the reader cannot parse fails the deduction.
+pub fn explore_schema(
+    config: &Config,
+    schema_name: &str,
+    table_name: &str,
+) -> Result<Vec<ExploredField>, ReadError> {
+    let runtime = create_async_tokio_runtime()?;
+    let qualified_lit = n_string_literal(&qualified_table_name(schema_name, table_name));
+    // `system_type_id` rather than `user_type_id`: an alias type is read as
+    // its base type, so it is deduced as one.
+    let query = format!(
+        "SELECT c.name, TYPE_NAME(c.system_type_id), c.is_nullable, \
+             CAST(CASE WHEN pk.column_id IS NULL THEN 0 ELSE 1 END AS BIT) \
+         FROM sys.columns c \
+         JOIN sys.objects o ON c.object_id = o.object_id \
+         LEFT JOIN ( \
+             SELECT ic.object_id, ic.column_id FROM sys.index_columns ic \
+             JOIN sys.indexes i ON i.object_id = ic.object_id AND i.index_id = ic.index_id \
+             WHERE i.is_primary_key = 1 \
+         ) pk ON pk.object_id = c.object_id AND pk.column_id = c.column_id \
+         WHERE o.object_id = OBJECT_ID({qualified_lit}) AND o.type IN ('U', 'V') \
+         ORDER BY c.column_id"
+    );
+    let columns: Vec<(String, String, bool, bool)> = execute_with_retries_if(
+        || {
+            runtime.block_on(async {
+                let mut client = connect_mssql(config, SilenceProfile::Reader)
+                    .await
+                    .map_err(mssql_read_err)?;
+                let rows = client
+                    .simple_query(&query)
+                    .await
+                    .map_err(mssql_read_err)?
+                    .into_first_result()
+                    .await
+                    .map_err(mssql_read_err)?;
+                Ok(rows
+                    .iter()
+                    .map(|row| {
+                        (
+                            row.get::<&str, _>(0).unwrap_or_default().to_string(),
+                            row.get::<&str, _>(1).unwrap_or_default().to_lowercase(),
+                            row.get::<bool, _>(2).unwrap_or(true),
+                            row.get::<bool, _>(3).unwrap_or(false),
+                        )
+                    })
+                    .collect())
+            })
+        },
+        is_transient_read,
+        RetryConfig::default(),
+        MAX_MSSQL_RETRIES,
+    )?;
+    if columns.is_empty() {
+        return Err(ReadError::Mssql(MssqlError::DeductionTableNotFound {
+            schema: schema_name.to_string(),
+            table: table_name.to_string(),
+        }));
+    }
+    columns
+        .into_iter()
+        .map(|(name, type_name, is_nullable, is_primary_key)| {
+            let Some(type_) = deduced_column_type(&type_name) else {
+                return Err(ReadError::Mssql(MssqlError::UnreadableColumnType {
+                    schema: schema_name.to_string(),
+                    table: table_name.to_string(),
+                    column: name,
+                    column_type: type_name,
+                }));
+            };
+            let type_ = if is_nullable {
+                Type::Optional(type_.into())
+            } else {
+                type_
+            };
+            let mut field = ExploredField::new(name, type_);
+            field.primary_key = is_primary_key;
+            Ok(field)
+        })
+        .collect()
 }
 
 async fn connect_mssql(
@@ -428,6 +564,7 @@ pub struct MssqlReader {
     /// `cdc.captured_columns`) or only from the source table (so matching
     /// `sys.columns` is enough).
     persistence_enabled: bool,
+    stop: StopSignal,
 }
 
 impl MssqlReader {
@@ -459,6 +596,7 @@ impl MssqlReader {
             tracks_lsn: false,
             saved_last_lsn: None,
             persistence_enabled: false,
+            stop: StopSignal::new(),
         })
     }
 
@@ -553,7 +691,13 @@ impl MssqlReader {
                     Some(ColumnData::DateTimeOffset(_))
                 ) =>
             {
-                let dt: Option<chrono::DateTime<chrono::Utc>> = row.get(col_idx);
+                // TDS stores a DATETIMEOFFSET as the UTC instant plus the
+                // offset. tiberius' `DateTime<Utc>` conversion subtracts the
+                // offset from the already-UTC instant once more, so the value
+                // is read with its offset and converted to UTC here.
+                let dt: Option<chrono::DateTime<chrono::Utc>> = row
+                    .get::<chrono::DateTime<chrono::FixedOffset>, _>(col_idx)
+                    .map(|dt| dt.with_timezone(&chrono::Utc));
                 match dt {
                     Some(dt) => crate::engine::DateTimeUtc::try_from(dt)
                         .map(Value::DateTimeUtc)
@@ -738,8 +882,8 @@ impl MssqlReader {
         let config = self.config.clone();
         let runtime = &self.runtime;
 
-        // Retry the whole probe on 1205/EADDRNOTAVAIL — both read-only,
-        // idempotent, with a fresh connection per attempt.
+        // The probe is read-only and idempotent, so retry transient failures
+        // with a fresh connection per attempt.
         let outcome = execute_with_retries_if(
             || {
                 runtime.block_on(async {
@@ -1670,6 +1814,10 @@ impl MssqlReader {
 }
 
 impl Reader for MssqlReader {
+    fn stop_signal(&self) -> Option<StopSignal> {
+        Some(self.stop.clone())
+    }
+
     fn seek(&mut self, frontier: &OffsetAntichain) -> Result<(), ReadError> {
         // The engine only calls `seek` when persistence is configured.  In
         // that case CDC is mandatory — the LSN we persist comes from CDC —
@@ -1699,8 +1847,8 @@ impl Reader for MssqlReader {
                 self.poll_cdc_changes().inspect_err(|_e| {
                     self.client = None;
                 })?;
-                if self.snapshot.is_empty() {
-                    std::thread::sleep(Self::wait_period());
+                if self.snapshot.is_empty() && self.stop.sleep(Self::wait_period()) {
+                    return Ok(ReadResult::Finished);
                 }
             } else {
                 return Ok(ReadResult::Finished);
@@ -2900,9 +3048,7 @@ const MSSQL_ERR_LSN_OUT_OF_RANGE: u32 = 313;
 fn classify_mssql_error(e: tiberius::error::Error) -> MssqlError {
     match &e {
         tiberius::error::Error::Io { .. } | tiberius::error::Error::Tls(_) => {
-            MssqlError::ConnectionFailed {
-                reason: e.to_string(),
-            }
+            MssqlError::ConnectionFailed { reason: e }
         }
         tiberius::error::Error::Server(token_err) => match token_err.code() {
             MSSQL_ERR_LOGIN_FAILED => MssqlError::AuthenticationFailed {
@@ -2943,4 +3089,36 @@ fn mssql_read_err(e: tiberius::error::Error) -> ReadError {
 #[allow(clippy::needless_pass_by_value)]
 fn mssql_write_err(e: tiberius::error::Error) -> WriteError {
     WriteError::Mssql(classify_mssql_error(e))
+}
+
+#[cfg(test)]
+mod retry_classification_tests {
+    use super::*;
+
+    #[test]
+    fn socket_silence_is_retryable_after_error_classification() {
+        let error = tiberius::error::Error::Io {
+            kind: std::io::ErrorKind::TimedOut,
+            message: "no read progress on the connection for 30s".to_owned(),
+        };
+        let classified = classify_mssql_error(error);
+        assert!(is_transient_mssql(&classified));
+    }
+
+    #[test]
+    fn tls_failure_is_not_retryable_after_error_classification() {
+        let classified = classify_mssql_error(tiberius::error::Error::Tls(
+            "invalid certificate".to_owned(),
+        ));
+        assert!(!is_transient_mssql(&classified));
+    }
+
+    #[test]
+    fn socket_silence_does_not_replay_an_ambiguous_write() {
+        let classified = classify_mssql_error(tiberius::error::Error::Io {
+            kind: std::io::ErrorKind::TimedOut,
+            message: "no read progress on the connection for 30s".to_owned(),
+        });
+        assert!(!is_transient_write(&WriteError::Mssql(classified)));
+    }
 }

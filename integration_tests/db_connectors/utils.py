@@ -737,6 +737,86 @@ class WireProtocolSupporterContext:
                 logging.warning(f"Warning: Failed to drop publication {pub_name}: {e}")
 
     @contextmanager
+    def replication_slot(self, plugin: str = "pgoutput"):
+        """Create a logical replication slot with a random name and drop it
+        afterwards, terminating its consumer first if there is one still
+        attached: a slot left behind would retain WAL forever."""
+        slot_name = f"pw_test_slot_{uuid.uuid4().hex}"
+        self.execute_sql(
+            f"SELECT pg_create_logical_replication_slot('{slot_name}', '{plugin}')"
+        )
+        try:
+            yield slot_name
+        finally:
+            for _ in range(10):
+                try:
+                    self.execute_sql(
+                        "SELECT pg_terminate_backend(active_pid) "
+                        "FROM pg_replication_slots "
+                        f"WHERE slot_name = '{slot_name}' AND active_pid IS NOT NULL"
+                    )
+                    self.execute_sql(
+                        "SELECT pg_drop_replication_slot(slot_name) "
+                        f"FROM pg_replication_slots WHERE slot_name = '{slot_name}'"
+                    )
+                    break
+                except Exception as e:
+                    logging.warning(
+                        f"Warning: Failed to drop replication slot {slot_name}: {e}"
+                    )
+                    time.sleep(1)
+
+    def replication_slot_confirmed_flush_lsn(self, slot_name: str) -> int | None:
+        """The slot's confirmed position as a number, for comparisons."""
+        with self._lock:
+            self.cursor.execute(
+                "SELECT confirmed_flush_lsn - '0/0'::pg_lsn "
+                "FROM pg_replication_slots WHERE slot_name = %s",
+                (slot_name,),
+            )
+            row = self.cursor.fetchone()
+        return None if row is None or row[0] is None else int(row[0])
+
+    def replication_slot_diagnostics(self, slot_name: str) -> dict[str, object] | None:
+        """Capture the slot and sender positions before a failed test cleans up."""
+        with self._lock:
+            self.cursor.execute(
+                "SELECT s.active AS active, s.restart_lsn::text AS restart_lsn, "
+                "s.confirmed_flush_lsn::text AS confirmed_flush_lsn, "
+                "r.state AS sender_state, r.sent_lsn::text AS sent_lsn, "
+                "r.write_lsn::text AS write_lsn, r.flush_lsn::text AS flush_lsn, "
+                "r.replay_lsn::text AS replay_lsn, "
+                "pg_current_wal_lsn()::text AS current_wal_lsn "
+                "FROM pg_replication_slots s "
+                "LEFT JOIN pg_stat_replication r ON r.pid = s.active_pid "
+                "WHERE s.slot_name = %s",
+                (slot_name,),
+            )
+            row = self.cursor.fetchone()
+            if row is None:
+                return None
+            return dict(zip((column.name for column in self.cursor.description), row))
+
+    def current_wal_lsn(self) -> int:
+        """The server's current WAL write position as a number."""
+        with self._lock:
+            self.cursor.execute("SELECT pg_current_wal_lsn() - '0/0'::pg_lsn")
+            row = self.cursor.fetchone()
+        return int(row[0])
+
+    def temporary_replication_slot_for(self, table_name: str) -> str | None:
+        """The name of the temporary slot a pipeline created to read the table."""
+        with self._lock:
+            self.cursor.execute(
+                "SELECT slot_name FROM pg_replication_slots "
+                "WHERE temporary AND slot_name LIKE %s",
+                (f"%{table_name.lower()}%",),
+            )
+            rows = self.cursor.fetchall()
+        assert len(rows) <= 1, rows
+        return rows[0][0] if rows else None
+
+    @contextmanager
     def temporary_table(self, ddl_fmt: str | None = None):
         """Yield a randomly-generated table name and drop the table
         unconditionally afterwards. If ``ddl_fmt`` is provided, it is
@@ -1776,14 +1856,26 @@ class AtlasContext:
 
     def _wait_index_queryable(self, collection: str, index_name: str) -> None:
         deadline = time.monotonic() + self.INDEX_READY_TIMEOUT_S
+        indexes: list[dict] = []
         while time.monotonic() < deadline:
-            for idx in self.collection(collection).list_search_indexes():
-                if idx.get("name") == index_name and idx.get("queryable"):
+            indexes = [
+                idx
+                for idx in self.collection(collection).list_search_indexes()
+                if idx.get("name") == index_name
+            ]
+            for idx in indexes:
+                if idx.get("status") == "FAILED":
+                    raise RuntimeError(
+                        f"vector search index {index_name!r} on {collection!r} failed: "
+                        f"{json.dumps(idx, default=str)}"
+                    )
+                if idx.get("queryable"):
                     return
             time.sleep(2)
         raise TimeoutError(
-            f"vector search index {index_name!r} did not become queryable "
-            f"within {self.INDEX_READY_TIMEOUT_S}s"
+            f"vector search index {index_name!r} on {collection!r} did not become "
+            f"queryable within {self.INDEX_READY_TIMEOUT_S}s; "
+            f"last index state: {json.dumps(indexes, default=str)}"
         )
 
     def vector_search(

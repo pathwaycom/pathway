@@ -25,6 +25,7 @@ from pathway.internals.table_io import empty_from_schema
 from pathway.tests.utils import (
     T,
     assert_stream_equality,
+    assert_stream_equality_wo_index,
     assert_table_equality,
     assert_table_equality_wo_index,
     assert_table_equality_wo_index_types,
@@ -686,6 +687,78 @@ def test_ixref_optional():
     """
     )
     assert_table_equality_wo_index(returned, expected)
+
+
+def test_ix_optional_on_table_with_primary_key():
+    indexed_table = pw.debug.table_from_markdown(
+        """
+        k | v
+        1 | 10
+        2 | 20
+        """,
+        id_from=["k"],
+    )
+    indexer = T(
+        """
+        ref
+        1
+        3
+        """
+    ).select(
+        ptr=pw.if_else(pw.this.ref == 3, None, indexed_table.pointer_from(pw.this.ref))
+    )
+    returned = indexer.select(
+        k=indexed_table.ix(indexer.ptr, optional=True).k,
+        v=indexed_table.ix(indexer.ptr, optional=True).v,
+    )
+    expected = T(
+        """
+        k | v
+        1 | 10
+          |
+        """
+    )
+    assert_table_equality_wo_index(returned, expected)
+
+
+def test_ix_optional_on_table_with_primary_key_stream():
+    indexed_table = pw.debug.table_from_markdown(
+        """
+        k | v  | __time__ | __diff__
+        1 | 10 |     2    |     1
+        2 | 20 |     2    |     1
+        1 | 10 |     6    |    -1
+        1 | 11 |     6    |     1
+        """,
+        id_from=["k"],
+    )
+    indexer = T(
+        """
+          | ref | __time__ | __diff__
+        1 |  1  |     2    |     1
+        2 |  0  |     2    |     1
+        2 |  0  |     4    |    -1
+        2 |  2  |     4    |     1
+        """
+    ).select(
+        ptr=pw.if_else(pw.this.ref == 0, None, indexed_table.pointer_from(pw.this.ref))
+    )
+    returned = indexer.select(
+        k=indexed_table.ix(indexer.ptr, optional=True).k,
+        v=indexed_table.ix(indexer.ptr, optional=True).v,
+    )
+    expected = T(
+        """
+        k | v  | __time__ | __diff__
+        1 | 10 |     2    |     1
+          |    |     2    |     1
+          |    |     4    |    -1
+        2 | 20 |     4    |     1
+        1 | 10 |     6    |    -1
+        1 | 11 |     6    |     1
+        """
+    )
+    assert_stream_equality_wo_index(returned, expected)
 
 
 def test_indexing_two_values_groupby_hardcoded_values():

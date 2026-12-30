@@ -42,6 +42,9 @@ pub enum PineconeError {
     #[error("Pinecone HTTP request failed: {0}")]
     Http(#[from] reqwest::Error),
 
+    #[error("invalid Pinecone API key header: {0}")]
+    InvalidApiKey(#[from] reqwest::header::InvalidHeaderValue),
+
     #[error("Pinecone API returned status {status}: {body}")]
     Api { status: u16, body: String },
 
@@ -249,7 +252,11 @@ impl PineconeWriter {
         let url = format!("{control_host}/indexes/{index_name}");
         let response = client
             .get(&url)
-            .header(API_KEY_HEADER, api_key)
+            .header(
+                API_KEY_HEADER,
+                reqwest::header::HeaderValue::from_bytes(api_key.as_bytes())
+                    .map_err(PineconeError::from)?,
+            )
             .header(API_VERSION_HEADER, API_VERSION)
             .send()
             .map_err(PineconeError::from)?;
@@ -441,7 +448,10 @@ impl PineconeWriter {
             let response = self
                 .client
                 .post(url)
-                .header(API_KEY_HEADER, &self.api_key)
+                .header(
+                    API_KEY_HEADER,
+                    reqwest::header::HeaderValue::from_bytes(self.api_key.as_bytes())?,
+                )
                 .header(API_VERSION_HEADER, API_VERSION)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body.to_owned())

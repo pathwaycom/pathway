@@ -98,7 +98,7 @@ def build_prompt_structure(
 ):
     """
     Insert instructions for the LLM here.
-    max_tokens for the context. If gpt-3.5-turbo-16k is used, set it to 16k.
+    max_tokens limits the input context used by the prompt.
     """
     docs_str = " ".join(texts)
     encoding = tiktoken.get_encoding(encoding_name)
@@ -130,7 +130,7 @@ def build_prompt_structure(
 @pw.udf
 def build_prompt_query(postresql_table: str, query: str) -> str:
     prompt = f"""Transform the given query '{query}' into a specific SQL SELECT statement format.
-    For invalid queries, return the string 'None'. The result should be executable in PostgreSQL.
+    For invalid queries, use the string 'None'. The result should be executable in PostgreSQL.
 
     The query should include the following components:
     The SELECT clause should specify one or more columns from the table {postresql_table}.
@@ -167,6 +167,7 @@ def build_prompt_query(postresql_table: str, query: str) -> str:
     Make sure the query adheres to the specified format, and that it includes GROUP BY clause
     if you aggregate results
     and do not include any other SQL commands or clauses besides the SELECT statement.
+    Return a JSON object with a single key "sql_query" containing the SQL string, without Markdown.
     Thank you!"""
     return prompt
 
@@ -175,6 +176,11 @@ def build_prompt_query(postresql_table: str, query: str) -> str:
 def parse_str_to_list(response: str) -> list:
     dct = json.loads(response)
     return [dct[k] for k in sorted(dct)]
+
+
+@pw.udf
+def parse_sql_query(response: str) -> str:
+    return json.loads(response)["sql_query"]
 
 
 def structure_on_the_fly(
@@ -191,6 +197,7 @@ def structure_on_the_fly(
         model=model_locator,
         temperature=temperature,
         max_tokens=max_tokens,
+        response_format={"type": "json_object"},
         retry_strategy=pw.udfs.ExponentialBackoffRetryStrategy(),
         cache_strategy=pw.udfs.DefaultCache(),
     )
@@ -234,12 +241,13 @@ def unstructured_query(
         model=model_locator,
         temperature=temperature,
         max_tokens=max_tokens,
+        response_format={"type": "json_object"},
         retry_strategy=pw.udfs.ExponentialBackoffRetryStrategy(),
         cache_strategy=pw.udfs.DefaultCache(),
     )
 
     query += query.select(
-        sql_query=model(prompt_chat_single_qa(pw.this.prompt)),
+        sql_query=parse_sql_query(model(prompt_chat_single_qa(pw.this.prompt))),
     )
 
     # Connecting to the document database for queries
@@ -277,7 +285,7 @@ def run(
     api_key: str = os.environ.get("OPENAI_API_KEY", ""),
     host: str = os.environ.get("PATHWAY_REST_CONNECTOR_HOST", "0.0.0.0"),
     port: int = int(os.environ.get("PATHWAY_REST_CONNECTOR_PORT", "8080")),
-    model_locator: str = "gpt-3.5-turbo",  # "gpt-4",  # gpt-3.5-turbo-16k
+    model_locator: str = "gpt-4.1-mini",
     max_tokens: int = 120,
     temperature: float = 0.0,
     postresql_host: str = os.environ.get("POSTGRESQL_HOST", "localhost"),

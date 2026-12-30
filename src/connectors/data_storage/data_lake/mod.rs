@@ -31,6 +31,7 @@ use crate::connectors::data_format::{NDARRAY_ELEMENTS_FIELD_NAME, NDARRAY_SHAPE_
 use crate::connectors::data_storage::data_lake::buffering::PayloadType;
 use crate::connectors::data_storage::ConversionError;
 use crate::connectors::data_storage::ValuesMap;
+use crate::connectors::exploration::ExploredField;
 use crate::connectors::{WriteError, SPECIAL_FIELD_DIFF, SPECIAL_FIELD_TIME};
 use crate::engine::error::{limit_length, STANDARD_OBJECT_LENGTH_LIMIT};
 use crate::engine::{
@@ -44,6 +45,7 @@ pub mod buffering;
 pub mod delta;
 pub mod iceberg;
 pub mod iceberg_storage;
+pub mod nested;
 pub mod writer;
 
 pub use delta::DeltaBatchWriter;
@@ -58,6 +60,93 @@ const SPECIAL_OUTPUT_FIELDS: [(&str, Type); 2] = [
 ];
 const SNAPSHOT_OUTPUT_FIELDS: [(&str, Type); 1] = [(SPECIAL_FIELD_ID, Type::Pointer)];
 const PATHWAY_COLUMN_META_FIELD: &str = "pathway.column.metadata";
+
+/// Reads back the engine type from the dtype dictionary that
+/// `pathway.internals.dtype.DType.to_dict` produces and the lake writers store
+/// in the Pathway column metadata. `None` for an entry this engine doesn't
+/// know (e.g. written by a newer version).
+fn type_from_dtype_dict(dtype: &serde_json::Value) -> Option<Type> {
+    let wrapped = || type_from_dtype_dict(dtype.get("wrapped")?);
+    let type_ = match dtype.get("type")?.as_str()? {
+        "ANY" | "NONE" => Type::Any,
+        "BOOL" => Type::Bool,
+        "INT" => Type::Int,
+        "FLOAT" => Type::Float,
+        "STR" => Type::String,
+        "BYTES" => Type::Bytes,
+        "POINTER" => Type::Pointer,
+        "Json" => Type::Json,
+        "DATE_TIME_NAIVE" => Type::DateTimeNaive,
+        "DATE_TIME_UTC" => Type::DateTimeUtc,
+        "DURATION" => Type::Duration,
+        "PY_OBJECT_WRAPPER" => Type::PyObjectWrapper,
+        "OPTIONAL" => Type::Optional(wrapped()?.into()),
+        "LIST" => Type::List(wrapped()?.into()),
+        "FUTURE" => Type::Future(wrapped()?.into()),
+        "ARRAY" => {
+            let n_dim = match dtype.get("n_dim") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(n_dim) => Some(usize::try_from(n_dim.as_u64()?).ok()?),
+            };
+            Type::Array(n_dim, wrapped()?.into())
+        }
+        "TUPLE" => Type::Tuple(
+            dtype
+                .get("wrapped")?
+                .as_array()?
+                .iter()
+                .map(type_from_dtype_dict)
+                .collect::<Option<Vec<_>>>()?
+                .into(),
+        ),
+        _ => return None,
+    };
+    Some(type_)
+}
+
+/// Reads back a column definition from the Pathway column metadata the lake
+/// writers store (`ColumnSchema.to_dict` serialized to JSON): the type, the
+/// primary key flag, the default value and the description.
+fn explored_field_from_pathway_metadata(
+    name: &str,
+    metadata: &str,
+) -> Result<ExploredField, String> {
+    use base64::Engine as _;
+
+    let invalid =
+        |reason: &str| format!("invalid Pathway metadata of the column {name:?}: {reason}");
+    let metadata: serde_json::Value =
+        serde_json::from_str(metadata).map_err(|e| invalid(&e.to_string()))?;
+    let type_ = metadata
+        .get("dtype")
+        .and_then(type_from_dtype_dict)
+        .ok_or_else(|| invalid("unknown dtype"))?;
+    let mut field = ExploredField::new(name, type_);
+    field.primary_key = metadata
+        .get("primary_key")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    field.doc = metadata
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    if let Some(default) = metadata.get("_serialized_default_value") {
+        let bytes = default
+            .as_str()
+            .and_then(|default| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(default)
+                    .ok()
+            })
+            .ok_or_else(|| invalid("malformed default value"))?;
+        field.default = Some(bincode::deserialize(&bytes).map_err(|e| invalid(&e.to_string()))?);
+    }
+    if let Some(json_schema) = metadata.get("_json_schema") {
+        field.json_schema =
+            Some(serde_json::from_value(json_schema.clone()).map_err(|e| invalid(&e.to_string()))?);
+    }
+    Ok(field)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum MaintenanceMode {
@@ -126,13 +215,48 @@ pub fn parquet_row_into_values_map<S: ::std::hash::BuildHasher>(
     parquet_row: &ParquetRow,
     column_types: &HashMap<String, Type, S>,
 ) -> ValuesMap {
+    parquet_row_into_values_map_with_schema(parquet_row, column_types, &HashMap::new())
+}
+
+pub fn parquet_row_into_values_map_with_schema<S: ::std::hash::BuildHasher>(
+    parquet_row: &ParquetRow,
+    column_types: &HashMap<String, Type, S>,
+    nested_schemas: &nested::NestedSchemas,
+) -> ValuesMap {
     let mut row_map = HashMap::new();
     for (name, parquet_value) in parquet_row.get_column_iter() {
         let Some(expected_type) = column_types.get(name) else {
             // Column outside of the user-provided schema
             continue;
         };
-        let value = parquet_value_into_pathway_value(parquet_value, expected_type, name);
+        let schema = nested_schemas.get(name);
+        let native_json = expected_type.unoptionalize() == &Type::Json
+            && matches!(
+                parquet_value,
+                ParquetValue::Group(_)
+                    | ParquetValue::MapInternal(_)
+                    | ParquetValue::ListInternal(_)
+            );
+        let value = if schema.is_some() || native_json {
+            if matches!(parquet_value, ParquetValue::Str(_)) {
+                parquet_value_into_pathway_value(parquet_value, expected_type, name)
+            } else {
+                nested::parquet(
+                    parquet_value,
+                    schema,
+                    &crate::connectors::data_format::json_schema::child_path("", name),
+                )
+                .map(|json| {
+                    if json.is_null() && expected_type.is_optional() {
+                        Value::None
+                    } else {
+                        Value::from(json)
+                    }
+                })
+            }
+        } else {
+            parquet_value_into_pathway_value(parquet_value, expected_type, name)
+        };
         row_map.insert(name.clone(), value);
     }
 
@@ -341,6 +465,14 @@ pub fn columns_into_pathway_values<S: ::std::hash::BuildHasher>(
     entry: &ArrowRecordBatch,
     column_types: &HashMap<String, Type, S>,
 ) -> Vec<ValuesMap> {
+    columns_into_pathway_values_with_schema(entry, column_types, &HashMap::new())
+}
+
+pub fn columns_into_pathway_values_with_schema<S: ::std::hash::BuildHasher>(
+    entry: &ArrowRecordBatch,
+    column_types: &HashMap<String, Type, S>,
+    nested_schemas: &nested::NestedSchemas,
+) -> Vec<ValuesMap> {
     let rows_count = entry.num_rows();
     let mut result = vec![HashMap::new(); rows_count];
 
@@ -348,8 +480,38 @@ pub fn columns_into_pathway_values<S: ::std::hash::BuildHasher>(
         let Some(column) = entry.column_by_name(column_name) else {
             continue;
         };
-        let values_vector =
-            column_into_pathway_values(column, expected_type, column_name, rows_count);
+        let schema = nested_schemas.get(column_name);
+        let native_json = expected_type.unoptionalize() == &Type::Json
+            && matches!(
+                column.data_type(),
+                ArrowDataType::Struct(_)
+                    | ArrowDataType::Map(_, _)
+                    | ArrowDataType::List(_)
+                    | ArrowDataType::LargeList(_)
+                    | ArrowDataType::FixedSizeList(_, _)
+                    | ArrowDataType::ListView(_)
+                    | ArrowDataType::LargeListView(_)
+            );
+        let values_vector = if schema.is_some() || native_json {
+            if nested::is_json_text_type(column.data_type()) {
+                column_into_pathway_values(column, expected_type, column_name, rows_count)
+            } else {
+                let path = crate::connectors::data_format::json_schema::child_path("", column_name);
+                (0..rows_count)
+                    .map(|index| {
+                        nested::arrow(column, index, schema, &path).map(|json| {
+                            if json.is_null() && expected_type.is_optional() {
+                                Value::None
+                            } else {
+                                Value::from(json)
+                            }
+                        })
+                    })
+                    .collect()
+            }
+        } else {
+            column_into_pathway_values(column, expected_type, column_name, rows_count)
+        };
         for (index, value) in values_vector.into_iter().enumerate() {
             result[index].insert(column_name.clone(), value);
         }

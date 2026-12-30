@@ -1623,3 +1623,124 @@ def test_sqlite_read_schema_primary_key_duplicate_keys_surface_per_row_error(
     with open(output_path) as f:
         rows = [json.loads(line) for line in f]
     assert [(r["k"], r["v"]) for r in rows] == [(1, "alpha")]
+
+
+def _reader_thread_ids() -> set[int]:
+    # Reader threads are named `pathway:connector-...`; the kernel keeps the
+    # first 15 bytes of a thread name.
+    thread_ids = set()
+    for task in pathlib.Path("/proc/self/task").iterdir():
+        try:
+            name = (task / "comm").read_text().strip()
+        except (FileNotFoundError, ProcessLookupError):  # the thread has finished
+            continue
+        if name.startswith("pathway:connect"):
+            try:
+                stat = (task / "stat").read_text()
+            except (FileNotFoundError, ProcessLookupError):  # the thread has finished
+                continue
+            # Linux may keep a joined thread in /proc briefly while it finishes
+            # exiting in the kernel. PF_EXITING means it cannot run user code.
+            flags = int(stat.rsplit(") ", 1)[1].split()[6])
+            if not flags & 0x00000004:  # PF_EXITING
+                thread_ids.add(int(task.name))
+    return thread_ids
+
+
+def test_reader_thread_ids_ignore_threads_that_exit_during_enumeration(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    tasks = [pathlib.Path(f"/proc/self/task/{tid}") for tid in (1, 2, 3, 4)]
+
+    def read_thread_name(path: pathlib.Path) -> str:
+        if path.name == "stat":
+            return f"{path.parent.name} (pathway:connect) R 0 0 0 0 0 0"
+        match path.parent.name:
+            case "1":
+                return "pathway:connect"
+            case "2":
+                raise ProcessLookupError("thread exited during read")
+            case "3":
+                raise FileNotFoundError("thread exited before open")
+            case _:
+                return "other-thread"
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pathlib.Path, "iterdir", lambda _: iter(tasks))
+        patch.setattr(pathlib.Path, "read_text", read_thread_name)
+        assert _reader_thread_ids() == {1}
+
+
+def test_reader_thread_ids_exclude_threads_exiting_in_the_kernel(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    tasks = [pathlib.Path(f"/proc/self/task/{tid}") for tid in (1, 2)]
+
+    def read_thread_file(path: pathlib.Path) -> str:
+        if path.name == "comm":
+            return "pathway:connect"
+        # The command field can itself contain a closing parenthesis.
+        flags = 4 if path.parent.name == "2" else 0
+        return f"{path.parent.name} (pathway:connect)) R 0 0 0 0 0 {flags}"
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pathlib.Path, "iterdir", lambda _: iter(tasks))
+        patch.setattr(pathlib.Path, "read_text", read_thread_file)
+        assert _reader_thread_ids() == {1}
+
+
+needs_proc_thread_names = pytest.mark.skipif(
+    not pathlib.Path("/proc/self/task").is_dir(),
+    reason="thread names are read from /proc",
+)
+
+
+@needs_proc_thread_names
+def test_sqlite_reader_stops_when_run_fails(tmp_path: pathlib.Path):
+    # Every streaming reader waiting for new data stops through the same
+    # mechanism; SQLite stands for all of them here.
+    db_path = tmp_path / "db.sqlite"
+    connection = sqlite3.connect(db_path)
+    connection.execute("CREATE TABLE t (k INTEGER PRIMARY KEY, v TEXT)")
+    connection.execute("INSERT INTO t VALUES (1, 'one')")
+    connection.commit()
+    connection.close()
+
+    class InputSchema(pw.Schema):
+        k: int = pw.column_definition(primary_key=True)
+        v: str
+
+    @pw.udf
+    def fail(_: pw.Pointer) -> int:
+        raise RuntimeError("the run fails on purpose")
+
+    table = pw.io.sqlite.read(db_path, "t", InputSchema, autocommit_duration_ms=10)
+    pw.io.null.write(table.select(failure=fail(table.id)))
+
+    threads_before = _reader_thread_ids()
+    with pytest.raises(Exception, match="the run fails on purpose"):
+        pw.run(monitoring_level=pw.MonitoringLevel.NONE)
+    assert _reader_thread_ids() - threads_before == set()
+
+
+@needs_proc_thread_names
+def test_started_readers_stop_when_building_the_run_fails(tmp_path: pathlib.Path):
+    # Empty: the reader has nothing to send and waits for new files at once.
+    input_path = tmp_path / "input"
+    input_path.mkdir()
+
+    class InputSchema(pw.Schema):
+        k: int = pw.column_definition(primary_key=True)
+        v: str
+
+    table = pw.io.jsonlines.read(
+        input_path, schema=InputSchema, mode="streaming", autocommit_duration_ms=10
+    )
+    # The output database can't be opened. The writer is built after the reader
+    # of its table has started, so building the run fails with the reader running.
+    pw.io.sqlite.write(table, tmp_path / "missing" / "out.sqlite", "t")
+
+    threads_before = _reader_thread_ids()
+    with pytest.raises(Exception, match="Failed to open Sqlite connection"):
+        pw.run(monitoring_level=pw.MonitoringLevel.NONE)
+    assert _reader_thread_ids() - threads_before == set()

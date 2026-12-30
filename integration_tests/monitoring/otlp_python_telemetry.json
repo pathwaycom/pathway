@@ -1,0 +1,837 @@
+{
+ "error": {
+  "engine_log_forms": [
+   {
+    "record": {
+     "attributes": [
+      "code.file.path",
+      "code.line.number"
+     ],
+     "body": [
+      "stringValue"
+     ],
+     "severityNumber": "SEVERITY_NUMBER_INFO",
+     "severityText": "INFO"
+    },
+    "resource": {
+     "attributes": {
+      "license.key": {
+       "stringValue": "<license key>"
+      },
+      "python.version": {
+       "stringValue": "<sys.version>"
+      },
+      "run.id": {
+       "stringValue": "<run.id>"
+      },
+      "service.instance.id": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.name": {
+       "stringValue": "pathway"
+      },
+      "service.namespace": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.version": {
+       "stringValue": "<pathway.__version__>"
+      }
+     }
+    },
+    "resourceSchemaUrl": null,
+    "scope": {
+     "name": "pathway_engine.*"
+    },
+    "scopeSchemaUrl": null
+   }
+  ],
+  "logs": [],
+  "spans": [
+   {
+    "resource": {
+     "attributes": {
+      "license.key": {
+       "stringValue": "<license key>"
+      },
+      "python.version": {
+       "stringValue": "<sys.version>"
+      },
+      "run.id": {
+       "stringValue": "<run.id>"
+      },
+      "service.instance.id": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.name": {
+       "stringValue": "pathway"
+      },
+      "service.namespace": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.version": {
+       "stringValue": "<pathway.__version__>"
+      }
+     }
+    },
+    "resourceSchemaUrl": null,
+    "scope": {
+     "name": "pathway-tracer"
+    },
+    "scopeSchemaUrl": null,
+    "span": {
+     "attributes": {
+      "graph_statistics": {
+       "stringValue": "{\"input(errorlog)\": 1, \"input(pandas)\": 1, \"select\": 1, \"output(null)\": 1}"
+      },
+      "worker_count": {
+       "intValue": "1"
+      },
+      "worker_id": {
+       "intValue": "0"
+      },
+      "xpacks_used": {
+       "arrayValue": {}
+      }
+     },
+     "endTimeUnixNano": "<time>",
+     "flags": 768,
+     "kind": "SPAN_KIND_INTERNAL",
+     "name": "graph_runner.build",
+     "parentSpanId": "<span0>",
+     "spanId": "<span0>",
+     "startTimeUnixNano": "<time>",
+     "status": {},
+     "traceId": "<trace0>"
+    }
+   },
+   {
+    "resource": {
+     "attributes": {
+      "license.key": {
+       "stringValue": "<license key>"
+      },
+      "python.version": {
+       "stringValue": "<sys.version>"
+      },
+      "run.id": {
+       "stringValue": "<run.id>"
+      },
+      "service.instance.id": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.name": {
+       "stringValue": "pathway"
+      },
+      "service.namespace": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.version": {
+       "stringValue": "<pathway.__version__>"
+      }
+     }
+    },
+    "resourceSchemaUrl": null,
+    "scope": {
+     "name": "pathway-tracer"
+    },
+    "scopeSchemaUrl": null,
+    "span": {
+     "endTimeUnixNano": "<time>",
+     "events": [
+      {
+       "attributes": {
+        "exception.escaped": {
+         "stringValue": "False"
+        },
+        "exception.message": {
+         "stringValue": "boom in udf"
+        },
+        "exception.stacktrace": "<traceback>",
+        "exception.type": {
+         "stringValue": "ValueError"
+        }
+       },
+       "name": "exception",
+       "timeUnixNano": "<time>"
+      }
+     ],
+     "flags": 256,
+     "kind": "SPAN_KIND_INTERNAL",
+     "name": "graph_runner.run",
+     "parentSpanId": null,
+     "spanId": "<span0>",
+     "startTimeUnixNano": "<time>",
+     "status": {
+      "code": "STATUS_CODE_ERROR",
+      "message": "ValueError: boom in udf"
+     },
+     "traceId": "<trace0>"
+    }
+   }
+  ]
+ },
+ "logs": {
+  "engine_log_forms": [
+   {
+    "record": {
+     "attributes": [
+      "code.file.path",
+      "code.line.number"
+     ],
+     "body": [
+      "stringValue"
+     ],
+     "severityNumber": "SEVERITY_NUMBER_INFO",
+     "severityText": "INFO"
+    },
+    "resource": {
+     "attributes": {
+      "license.key": {
+       "stringValue": "<license key>"
+      },
+      "python.version": {
+       "stringValue": "<sys.version>"
+      },
+      "run.id": {
+       "stringValue": "<run.id>"
+      },
+      "service.instance.id": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.name": {
+       "stringValue": "pathway"
+      },
+      "service.namespace": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.version": {
+       "stringValue": "<pathway.__version__>"
+      }
+     }
+    },
+    "resourceSchemaUrl": null,
+    "scope": {
+     "name": "pathway_engine.*"
+    },
+    "scopeSchemaUrl": null
+   },
+   {
+    "record": {
+     "attributes": [
+      "code.file.path",
+      "code.line.number"
+     ],
+     "body": [
+      "stringValue"
+     ],
+     "severityNumber": "SEVERITY_NUMBER_WARN",
+     "severityText": "WARN"
+    },
+    "resource": {
+     "attributes": {
+      "license.key": {
+       "stringValue": "<license key>"
+      },
+      "python.version": {
+       "stringValue": "<sys.version>"
+      },
+      "run.id": {
+       "stringValue": "<run.id>"
+      },
+      "service.instance.id": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.name": {
+       "stringValue": "pathway"
+      },
+      "service.namespace": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.version": {
+       "stringValue": "<pathway.__version__>"
+      }
+     }
+    },
+    "resourceSchemaUrl": null,
+    "scope": {
+     "name": "pathway_engine.*"
+    },
+    "scopeSchemaUrl": null
+   }
+  ],
+  "logs": [
+   {
+    "record": {
+     "attributes": {
+      "code.file.path": "<this file>",
+      "code.function.name": {
+       "stringValue": "run"
+      },
+      "code.line.number": "<line>",
+      "custom_int": {
+       "intValue": "7"
+      },
+      "custom_str": {
+       "stringValue": "x"
+      }
+     },
+     "body": {
+      "stringValue": "source says hello"
+     },
+     "observedTimeUnixNano": "<time>",
+     "severityNumber": "SEVERITY_NUMBER_WARN",
+     "severityText": "WARN",
+     "spanId": null,
+     "timeUnixNano": "<time>",
+     "traceId": null
+    },
+    "resource": {
+     "attributes": {
+      "license.key": {
+       "stringValue": "<license key>"
+      },
+      "python.version": {
+       "stringValue": "<sys.version>"
+      },
+      "run.id": {
+       "stringValue": "<run.id>"
+      },
+      "service.instance.id": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.name": {
+       "stringValue": "pathway"
+      },
+      "service.namespace": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.version": {
+       "stringValue": "<pathway.__version__>"
+      }
+     }
+    },
+    "resourceSchemaUrl": null,
+    "scope": {
+     "name": "pathway_test.telemetry"
+    },
+    "scopeSchemaUrl": null
+   },
+   {
+    "record": {
+     "attributes": {
+      "code.file.path": "<this file>",
+      "code.function.name": {
+       "stringValue": "check"
+      },
+      "code.line.number": "<line>",
+      "exception.message": {
+       "stringValue": "boom"
+      },
+      "exception.stacktrace": "<traceback>",
+      "exception.type": {
+       "stringValue": "ValueError"
+      }
+     },
+     "body": {
+      "stringValue": "udf failed"
+     },
+     "observedTimeUnixNano": "<time>",
+     "severityNumber": "SEVERITY_NUMBER_ERROR",
+     "severityText": "ERROR",
+     "spanId": null,
+     "timeUnixNano": "<time>",
+     "traceId": null
+    },
+    "resource": {
+     "attributes": {
+      "license.key": {
+       "stringValue": "<license key>"
+      },
+      "python.version": {
+       "stringValue": "<sys.version>"
+      },
+      "run.id": {
+       "stringValue": "<run.id>"
+      },
+      "service.instance.id": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.name": {
+       "stringValue": "pathway"
+      },
+      "service.namespace": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.version": {
+       "stringValue": "<pathway.__version__>"
+      }
+     }
+    },
+    "resourceSchemaUrl": null,
+    "scope": {
+     "name": "pathway_test.telemetry"
+    },
+    "scopeSchemaUrl": null
+   }
+  ],
+  "spans": [
+   {
+    "resource": {
+     "attributes": {
+      "license.key": {
+       "stringValue": "<license key>"
+      },
+      "python.version": {
+       "stringValue": "<sys.version>"
+      },
+      "run.id": {
+       "stringValue": "<run.id>"
+      },
+      "service.instance.id": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.name": {
+       "stringValue": "pathway"
+      },
+      "service.namespace": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.version": {
+       "stringValue": "<pathway.__version__>"
+      }
+     }
+    },
+    "resourceSchemaUrl": null,
+    "scope": {
+     "name": "pathway-tracer"
+    },
+    "scopeSchemaUrl": null,
+    "span": {
+     "attributes": {
+      "graph_statistics": {
+       "stringValue": "{\"input(errorlog)\": 1, \"input(python)\": 1, \"select\": 1, \"output(null)\": 1}"
+      },
+      "worker_count": {
+       "intValue": "1"
+      },
+      "worker_id": {
+       "intValue": "0"
+      },
+      "xpacks_used": {
+       "arrayValue": {}
+      }
+     },
+     "endTimeUnixNano": "<time>",
+     "flags": 768,
+     "kind": "SPAN_KIND_INTERNAL",
+     "name": "graph_runner.build",
+     "parentSpanId": "<span0>",
+     "spanId": "<span0>",
+     "startTimeUnixNano": "<time>",
+     "status": {},
+     "traceId": "<trace0>"
+    }
+   },
+   {
+    "resource": {
+     "attributes": {
+      "license.key": {
+       "stringValue": "<license key>"
+      },
+      "python.version": {
+       "stringValue": "<sys.version>"
+      },
+      "run.id": {
+       "stringValue": "<run.id>"
+      },
+      "service.instance.id": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.name": {
+       "stringValue": "pathway"
+      },
+      "service.namespace": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.version": {
+       "stringValue": "<pathway.__version__>"
+      }
+     }
+    },
+    "resourceSchemaUrl": null,
+    "scope": {
+     "name": "pathway-tracer"
+    },
+    "scopeSchemaUrl": null,
+    "span": {
+     "endTimeUnixNano": "<time>",
+     "flags": 256,
+     "kind": "SPAN_KIND_INTERNAL",
+     "name": "graph_runner.run",
+     "parentSpanId": null,
+     "spanId": "<span0>",
+     "startTimeUnixNano": "<time>",
+     "status": {},
+     "traceId": "<trace0>"
+    }
+   }
+  ]
+ },
+ "remote_parent": {
+  "engine_log_forms": [
+   {
+    "record": {
+     "attributes": [
+      "code.file.path",
+      "code.line.number"
+     ],
+     "body": [
+      "stringValue"
+     ],
+     "severityNumber": "SEVERITY_NUMBER_INFO",
+     "severityText": "INFO"
+    },
+    "resource": {
+     "attributes": {
+      "license.key": {
+       "stringValue": "<license key>"
+      },
+      "python.version": {
+       "stringValue": "<sys.version>"
+      },
+      "run.id": {
+       "stringValue": "<run.id>"
+      },
+      "service.instance.id": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.name": {
+       "stringValue": "pathway"
+      },
+      "service.namespace": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.version": {
+       "stringValue": "<pathway.__version__>"
+      }
+     }
+    },
+    "resourceSchemaUrl": null,
+    "scope": {
+     "name": "pathway_engine.*"
+    },
+    "scopeSchemaUrl": null
+   }
+  ],
+  "logs": [],
+  "spans": [
+   {
+    "resource": {
+     "attributes": {
+      "license.key": {
+       "stringValue": "<license key>"
+      },
+      "python.version": {
+       "stringValue": "<sys.version>"
+      },
+      "run.id": {
+       "stringValue": "<run.id>"
+      },
+      "service.instance.id": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.name": {
+       "stringValue": "pathway"
+      },
+      "service.namespace": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.version": {
+       "stringValue": "<pathway.__version__>"
+      }
+     }
+    },
+    "resourceSchemaUrl": null,
+    "scope": {
+     "name": "pathway-tracer"
+    },
+    "scopeSchemaUrl": null,
+    "span": {
+     "attributes": {
+      "graph_statistics": {
+       "stringValue": "{\"input(errorlog)\": 1, \"input(pandas)\": 1, \"output(null)\": 1}"
+      },
+      "worker_count": {
+       "intValue": "1"
+      },
+      "worker_id": {
+       "intValue": "0"
+      },
+      "xpacks_used": {
+       "arrayValue": {}
+      }
+     },
+     "endTimeUnixNano": "<time>",
+     "flags": 768,
+     "kind": "SPAN_KIND_INTERNAL",
+     "name": "graph_runner.build",
+     "parentSpanId": "<span0>",
+     "spanId": "<span0>",
+     "startTimeUnixNano": "<time>",
+     "status": {},
+     "traceId": "<trace0>"
+    }
+   },
+   {
+    "resource": {
+     "attributes": {
+      "license.key": {
+       "stringValue": "<license key>"
+      },
+      "python.version": {
+       "stringValue": "<sys.version>"
+      },
+      "run.id": {
+       "stringValue": "<run.id>"
+      },
+      "service.instance.id": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.name": {
+       "stringValue": "pathway"
+      },
+      "service.namespace": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.version": {
+       "stringValue": "<pathway.__version__>"
+      }
+     }
+    },
+    "resourceSchemaUrl": null,
+    "scope": {
+     "name": "pathway-tracer"
+    },
+    "scopeSchemaUrl": null,
+    "span": {
+     "endTimeUnixNano": "<time>",
+     "flags": 768,
+     "kind": "SPAN_KIND_INTERNAL",
+     "name": "graph_runner.run",
+     "parentSpanId": "<span0>",
+     "spanId": "<span0>",
+     "startTimeUnixNano": "<time>",
+     "status": {},
+     "traceId": "<trace0>"
+    }
+   }
+  ]
+ },
+ "workers": {
+  "engine_log_forms": [
+   {
+    "record": {
+     "attributes": [
+      "code.file.path",
+      "code.line.number"
+     ],
+     "body": [
+      "stringValue"
+     ],
+     "severityNumber": "SEVERITY_NUMBER_INFO",
+     "severityText": "INFO"
+    },
+    "resource": {
+     "attributes": {
+      "license.key": {
+       "stringValue": "<license key>"
+      },
+      "python.version": {
+       "stringValue": "<sys.version>"
+      },
+      "run.id": {
+       "stringValue": "<run.id>"
+      },
+      "service.instance.id": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.name": {
+       "stringValue": "pathway"
+      },
+      "service.namespace": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.version": {
+       "stringValue": "<pathway.__version__>"
+      }
+     }
+    },
+    "resourceSchemaUrl": null,
+    "scope": {
+     "name": "pathway_engine.*"
+    },
+    "scopeSchemaUrl": null
+   }
+  ],
+  "logs": [],
+  "spans": [
+   {
+    "resource": {
+     "attributes": {
+      "license.key": {
+       "stringValue": "<license key>"
+      },
+      "python.version": {
+       "stringValue": "<sys.version>"
+      },
+      "run.id": {
+       "stringValue": "<run.id>"
+      },
+      "service.instance.id": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.name": {
+       "stringValue": "pathway"
+      },
+      "service.namespace": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.version": {
+       "stringValue": "<pathway.__version__>"
+      }
+     }
+    },
+    "resourceSchemaUrl": null,
+    "scope": {
+     "name": "pathway-tracer"
+    },
+    "scopeSchemaUrl": null,
+    "span": {
+     "attributes": {
+      "graph_statistics": {
+       "stringValue": "{\"input(errorlog)\": 1, \"input(pandas)\": 1, \"output(null)\": 1}"
+      },
+      "worker_count": {
+       "intValue": "2"
+      },
+      "worker_id": {
+       "intValue": "0"
+      },
+      "xpacks_used": {
+       "arrayValue": {}
+      }
+     },
+     "endTimeUnixNano": "<time>",
+     "flags": 768,
+     "kind": "SPAN_KIND_INTERNAL",
+     "name": "graph_runner.build",
+     "parentSpanId": "<span0>",
+     "spanId": "<span0>",
+     "startTimeUnixNano": "<time>",
+     "status": {},
+     "traceId": "<trace0>"
+    }
+   },
+   {
+    "resource": {
+     "attributes": {
+      "license.key": {
+       "stringValue": "<license key>"
+      },
+      "python.version": {
+       "stringValue": "<sys.version>"
+      },
+      "run.id": {
+       "stringValue": "<run.id>"
+      },
+      "service.instance.id": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.name": {
+       "stringValue": "pathway"
+      },
+      "service.namespace": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.version": {
+       "stringValue": "<pathway.__version__>"
+      }
+     }
+    },
+    "resourceSchemaUrl": null,
+    "scope": {
+     "name": "pathway-tracer"
+    },
+    "scopeSchemaUrl": null,
+    "span": {
+     "attributes": {
+      "graph_statistics": {
+       "stringValue": "{\"input(errorlog)\": 1, \"input(pandas)\": 1, \"output(null)\": 1}"
+      },
+      "worker_count": {
+       "intValue": "2"
+      },
+      "worker_id": {
+       "intValue": "1"
+      },
+      "xpacks_used": {
+       "arrayValue": {}
+      }
+     },
+     "endTimeUnixNano": "<time>",
+     "flags": 768,
+     "kind": "SPAN_KIND_INTERNAL",
+     "name": "graph_runner.build",
+     "parentSpanId": "<span0>",
+     "spanId": "<span0>",
+     "startTimeUnixNano": "<time>",
+     "status": {},
+     "traceId": "<trace0>"
+    }
+   },
+   {
+    "resource": {
+     "attributes": {
+      "license.key": {
+       "stringValue": "<license key>"
+      },
+      "python.version": {
+       "stringValue": "<sys.version>"
+      },
+      "run.id": {
+       "stringValue": "<run.id>"
+      },
+      "service.instance.id": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.name": {
+       "stringValue": "pathway"
+      },
+      "service.namespace": {
+       "stringValue": "telemetry-form-test"
+      },
+      "service.version": {
+       "stringValue": "<pathway.__version__>"
+      }
+     }
+    },
+    "resourceSchemaUrl": null,
+    "scope": {
+     "name": "pathway-tracer"
+    },
+    "scopeSchemaUrl": null,
+    "span": {
+     "endTimeUnixNano": "<time>",
+     "flags": 256,
+     "kind": "SPAN_KIND_INTERNAL",
+     "name": "graph_runner.run",
+     "parentSpanId": null,
+     "spanId": "<span0>",
+     "startTimeUnixNano": "<time>",
+     "status": {},
+     "traceId": "<trace0>"
+    }
+   }
+  ]
+ }
+}
