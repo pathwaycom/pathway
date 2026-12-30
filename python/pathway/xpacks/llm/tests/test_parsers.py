@@ -15,11 +15,15 @@ from PIL import Image
 
 import pathway as pw
 from pathway.tests.utils import assert_table_equality
+from pathway.xpacks.llm.constants import DEFAULT_VISION_MODEL
+from pathway.xpacks.llm.llms import OpenAIChat
 from pathway.xpacks.llm.parsers import (
+    ImageParser,
     PaddleOCRParser,
     PypdfParser,
     Utf8Parser,
     _detect_ocr_input_type,
+    default_vision_llm,
 )
 
 for _ in range(10):
@@ -66,6 +70,16 @@ def test_utf8parser_on_strings():
     assert_table_equality(
         result, pw.debug.table_from_pandas(pd.DataFrame([dict(ret=txt)]))
     )
+
+
+def test_default_vision_model_is_served(monkeypatch):
+    # OpenAI shuts down gpt-4o-mini on 14 January 2027 and names gpt-6-luna,
+    # which accepts image input, as its replacement.
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    assert DEFAULT_VISION_MODEL == "gpt-6-luna"
+    for llm in (default_vision_llm(), ImageParser().llm):
+        assert isinstance(llm, OpenAIChat)
+        assert llm.kwargs["model"] == DEFAULT_VISION_MODEL
 
 
 def _create_temp_pdf_with_text(text: str, path: Path) -> Path:
