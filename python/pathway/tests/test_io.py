@@ -3696,7 +3696,7 @@ def test_persistence_one_worker_has_no_committed_timestamp(tmp_path):
         ),
     ],
 )
-@only_with_license_key("connector_name", ["mssql"])
+@only_with_license_key("connector_name", ["iceberg", "mssql"])
 def test_reader_requires_primary_key(connector_name, reader_factory, error_match):
     """Connectors that need a primary key to identify rows must reject a
     schema that doesn't declare one, at `read()` time, before any I/O —
