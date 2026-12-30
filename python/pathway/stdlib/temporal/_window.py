@@ -780,7 +780,11 @@ def windowby(
     Args:
         time_expr (pw.ColumnExpression[int | float | datetime]): Column expression used for windowing
         window: type window to use
-        instance: optional column expression to act as a shard key
+        instance: optional column expression to act as a shard key. Windows are
+            computed independently for each value of ``instance``. Its value is
+            available in ``reduce`` as ``pw.this._pw_instance``. To compute windows
+            per combination of several columns, pass ``pw.make_tuple(...)`` of them
+            and read the components with ``pw.this._pw_instance[i]``.
 
     Examples:
 
@@ -811,6 +815,35 @@ def windowby(
     0        | 4     | 3     | 1
     0        | 8     | 8     | 3
     1        | 1     | 16    | 2
+
+    To compute windows separately for every combination of several columns, pass
+    a tuple of them as ``instance``:
+
+    >>> t = pw.debug.table_from_markdown(
+    ... '''
+    ... sensor | metric | t | v
+    ... A      | temp   | 1 | 20
+    ... A      | temp   | 3 | 22
+    ... A      | hum    | 2 | 40
+    ... B      | temp   | 4 | 18
+    ... B      | temp   | 6 | 19
+    ... ''')
+    >>> result = t.windowby(
+    ...     t.t,
+    ...     window=pw.temporal.tumbling(duration=5),
+    ...     instance=pw.make_tuple(t.sensor, t.metric),
+    ... ).reduce(
+    ...     sensor=pw.this._pw_instance[0],
+    ...     metric=pw.this._pw_instance[1],
+    ...     window_start=pw.this._pw_window_start,
+    ...     max_v=pw.reducers.max(pw.this.v),
+    ... )
+    >>> pw.debug.compute_and_print(result, include_id=False)
+    sensor | metric | window_start | max_v
+    A      | hum    | 0            | 40
+    A      | temp   | 0            | 22
+    B      | temp   | 0            | 18
+    B      | temp   | 5            | 19
     """
     return window._apply(self, time_expr, behavior, instance)
 
