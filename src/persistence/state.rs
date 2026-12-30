@@ -36,6 +36,7 @@ pub struct MetadataAccessor {
     backend: Box<dyn PersistenceBackend>,
     internal_state: StoredMetadata,
     past_runs_threshold_time: TotalFrontier<Timestamp>,
+    has_stable_version: bool,
 
     current_key_to_use: String,
     next_key_to_use: String,
@@ -263,6 +264,7 @@ impl MetadataAccessor {
             backend,
             internal_state,
             past_runs_threshold_time,
+            has_stable_version: latest_stable_version.is_some(),
             current_key_to_use,
             next_key_to_use,
         })
@@ -270,6 +272,14 @@ impl MetadataAccessor {
 
     pub fn past_runs_threshold_time(&self) -> TotalFrontier<Timestamp> {
         self.past_runs_threshold_time
+    }
+
+    /// The threshold time the input snapshots are restored up to, or `None`
+    /// if no metadata version has a block from every worker: then no
+    /// checkpoint was ever completed, and nothing is restored.
+    pub fn input_snapshot_threshold_time(&self) -> Option<TotalFrontier<Timestamp>> {
+        self.has_stable_version
+            .then_some(self.past_runs_threshold_time)
     }
 
     pub fn accept_finalized_timestamp(&mut self, timestamp: TotalFrontier<Timestamp>) {

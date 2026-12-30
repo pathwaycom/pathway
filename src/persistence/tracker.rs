@@ -319,7 +319,7 @@ impl WorkerPersistentStorage {
     ) -> Result<Vec<Box<dyn ReadInputSnapshot>>, PersistenceBackendError> {
         self.config.create_snapshot_readers(
             persistent_id,
-            self.metadata_storage.past_runs_threshold_time(),
+            self.metadata_storage.input_snapshot_threshold_time(),
             query_purpose,
         )
     }

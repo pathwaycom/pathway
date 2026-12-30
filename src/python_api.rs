@@ -9939,6 +9939,12 @@ fn explore_schema(
     source_description: &str,
     format: Option<String>,
 ) -> PyResult<Py<PyAny>> {
+    // The engine hands log records to Python on a separate thread. Wait for the
+    // ones logged during the deduction (e.g. a warning about a table without a
+    // primary key), so they reach the Python loggers before this call returns.
+    defer! {
+        log::logger().flush();
+    }
     let deduction_error = |e: &dyn std::fmt::Display| {
         PyValueError::new_err(format!(
             "Failed to deduce the schema of {source_description}: {e}"

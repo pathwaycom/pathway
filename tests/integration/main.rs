@@ -27,6 +27,7 @@ mod test_filesystem_recovery;
 mod test_filesystem_verification;
 mod test_formatter_context_reuse;
 mod test_gradual_broadcast;
+mod test_input_snapshot_recovery;
 mod test_json_output;
 mod test_jsonlines;
 mod test_key;
