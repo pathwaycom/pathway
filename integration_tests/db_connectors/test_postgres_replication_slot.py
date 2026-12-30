@@ -389,9 +389,19 @@ def _wait_for_slot_past(postgres, slot_name_getter, other_table, worker):
         )
         if slot_lsn is not None and slot_lsn >= target_lsn:
             return
-        assert (
-            time.monotonic() < deadline
-        ), f"The slot stays at {slot_lsn} behind {target_lsn}. Log:\n{worker.log()}"
+        if time.monotonic() >= deadline:
+            try:
+                diagnostics = (
+                    None
+                    if slot_name is None
+                    else postgres.replication_slot_diagnostics(slot_name)
+                )
+            except Exception as exc:
+                diagnostics = f"Could not query slot diagnostics: {exc}"
+            raise AssertionError(
+                f"The slot stays at {slot_lsn} behind {target_lsn}. "
+                f"Slot and sender positions: {diagnostics}. Log:\n{worker.log()}"
+            )
         postgres.execute_sql(f"INSERT INTO {other_table} VALUES ({n_writes})")
         n_writes += 1
         time.sleep(0.5)

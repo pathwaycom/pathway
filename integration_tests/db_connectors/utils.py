@@ -777,6 +777,26 @@ class WireProtocolSupporterContext:
             row = self.cursor.fetchone()
         return None if row is None or row[0] is None else int(row[0])
 
+    def replication_slot_diagnostics(self, slot_name: str) -> dict[str, object] | None:
+        """Capture the slot and sender positions before a failed test cleans up."""
+        with self._lock:
+            self.cursor.execute(
+                "SELECT s.active AS active, s.restart_lsn::text AS restart_lsn, "
+                "s.confirmed_flush_lsn::text AS confirmed_flush_lsn, "
+                "r.state AS sender_state, r.sent_lsn::text AS sent_lsn, "
+                "r.write_lsn::text AS write_lsn, r.flush_lsn::text AS flush_lsn, "
+                "r.replay_lsn::text AS replay_lsn, "
+                "pg_current_wal_lsn()::text AS current_wal_lsn "
+                "FROM pg_replication_slots s "
+                "LEFT JOIN pg_stat_replication r ON r.pid = s.active_pid "
+                "WHERE s.slot_name = %s",
+                (slot_name,),
+            )
+            row = self.cursor.fetchone()
+            if row is None:
+                return None
+            return dict(zip((column.name for column in self.cursor.description), row))
+
     def current_wal_lsn(self) -> int:
         """The server's current WAL write position as a number."""
         with self._lock:
