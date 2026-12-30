@@ -172,10 +172,6 @@ def test_backfilling_fs_storage(
 
 
 @pytest.mark.flaky(reruns=1)
-@pytest.mark.skipif(
-    not (os.getenv("AWS_S3_ACCESS_KEY") and os.getenv("AWS_S3_SECRET_ACCESS_KEY")),
-    reason="requires AWS credentials for S3 backfilling",
-)
 def test_backfilling_s3_storage(
     tmp_path: pathlib.Path, kafka_context: KafkaTestContext, s3_path: str
 ):

@@ -135,8 +135,7 @@ use crate::connectors::data_storage::mysql::{MysqlReader, MysqlWriter};
 use crate::connectors::data_storage::nats;
 use crate::connectors::data_storage::pinecone::PineconeWriter;
 use crate::connectors::data_storage::pulsar::{
-    explore_schema as explore_pulsar_schema, PulsarConnectionFactory, PulsarSchemaProvider,
-    PulsarSubscriptionSpec, SchemaLookupError,
+    PulsarConnectionFactory, PulsarSchemaProvider, PulsarSubscriptionSpec, SchemaLookupError,
 };
 use crate::connectors::data_storage::qdrant::QdrantWriteError;
 use crate::connectors::data_storage::scanner::{FilesystemScanner, S3Scanner};
@@ -9955,8 +9954,13 @@ fn explore_schema(
         "pulsar" => {
             let topic = data_storage.message_queue_fixed_topic()?;
             let (runtime, client) = data_storage.pulsar_runtime_and_client()?;
-            explore_pulsar_schema(&runtime, &client, &topic, format.as_deref())
-                .map_err(|e| deduction_error(&e))?
+            crate::connectors::data_storage::pulsar::explore_schema(
+                &runtime,
+                &client,
+                &topic,
+                format.as_deref(),
+            )
+            .map_err(|e| deduction_error(&e))?
         }
         "postgres" => {
             let connection_string = data_storage.connection_string()?;

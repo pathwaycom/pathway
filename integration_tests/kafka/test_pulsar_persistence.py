@@ -44,8 +44,6 @@ from .utils import (  # noqa: E402
     pulsar_subscribe,
 )
 
-pytestmark = pytest.mark.usefixtures("requires_license")
-
 IDENTITY_PROGRAM_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "pw_pulsar_identity_program.py"
 )

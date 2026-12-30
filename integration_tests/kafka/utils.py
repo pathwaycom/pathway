@@ -1241,10 +1241,6 @@ PULSAR_AUTH_TOKEN = (
 )
 
 
-if token_file := os.getenv("PULSAR_AUTH_TOKEN_FILE"):
-    PULSAR_AUTH_TOKEN = pathlib.Path(token_file).read_text().strip()
-
-
 # --- The shared SIGKILL persistence scenario ------------------------------
 #
 # Used by the MQTT, NATS JetStream and Pulsar persistence tests. Each test

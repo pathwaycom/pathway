@@ -37,8 +37,6 @@ from .utils import (
     pulsar_subscribe,
 )
 
-pytestmark = pytest.mark.usefixtures("requires_license")
-
 WAIT_TIMEOUT_SECS = 30
 
 # How long the broker stays unreachable in the outage test. The client
@@ -1489,7 +1487,7 @@ def test_pulsar_read_message_key(pulsar_context, input_format):
     keyless_payload = "keyless" if input_format == "plaintext" else b"keyless"
     keyless_rows = pandas_table.loc[pandas_table["data"] == keyless_payload]
     assert len(keyless_rows) == 1
-    assert pd.isna(keyless_rows.iloc[0]["key"])
+    assert keyless_rows.iloc[0]["key"] is None
 
 
 @pytest.mark.flaky(reruns=3)

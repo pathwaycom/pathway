@@ -7,8 +7,6 @@ import os
 
 import pytest
 
-from pathway.internals.config import get_pathway_config
-
 from .utils import (
     KINESIS_BULK_ENDPOINT_URL,
     KINESIS_ENDPOINT_URL,
@@ -18,12 +16,6 @@ from .utils import (
     PulsarTestContext,
     RabbitmqTestContext,
 )
-
-
-@pytest.fixture(scope="session")
-def requires_license():
-    if not get_pathway_config().license_key:
-        pytest.skip("requires a Pathway license key")
 
 
 @pytest.fixture
