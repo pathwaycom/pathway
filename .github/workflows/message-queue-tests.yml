@@ -1,15 +1,15 @@
 name: Integration Tests / message queues
-run-name: Integration Tests / message queues — PR 309 preview
+run-name: Integration Tests / message queues — PR ${{ github.event.pull_request.number }}
 
 on:
-  push:
-    branches: [ci/message-queues-check-309]
+  pull_request:
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: message-queues-check-309
+  group: message-queues-check-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
