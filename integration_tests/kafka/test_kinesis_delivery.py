@@ -15,6 +15,8 @@ import requests
 import pathway as pw
 from pathway.engine import EngineError
 
+pytestmark = pytest.mark.usefixtures("requires_license")
+
 
 @pytest.fixture(autouse=True)
 def _single_writer(monkeypatch):

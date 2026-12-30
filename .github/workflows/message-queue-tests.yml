@@ -1,0 +1,159 @@
+name: Integration Tests / message queues
+run-name: Integration Tests / message queues — ${{ inputs.pr && format('PR {0}', inputs.pr) || 'daily' }}
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Open pull request number (including forks)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: message-queues-${{ inputs.pr || 'daily' }}
+  cancel-in-progress: true
+
+jobs:
+  # Resolve the SHA and its origin together before running any PR code.
+  revision:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      trusted: ${{ steps.source.outputs.trusted }}
+    steps:
+      - id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            echo "trusted=true" >> "$GITHUB_OUTPUT"
+          else
+            [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "Expected a PR number"; exit 1; }
+            pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")
+            jq -e '.state == "open" and .head.repo != null' <<< "$pr" > /dev/null
+            jq -r '"sha=\(.head.sha)", "trusted=\(.head.repo.id == .base.repo.id)"' <<< "$pr" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: revision
+    name: Build integration test wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_OPT_LEVEL: '0'
+      RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.revision.outputs.sha }}
+          persist-credentials: false
+
+      - name: Free space for the Rust build
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h .
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake libclang-dev libmagic1 libpq-dev libssl-dev \
+            lld llvm-dev pkg-config protobuf-compiler
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: ${{ github.event_name == 'schedule' }}
+          cache-dependency-glob: pyproject.toml
+
+      - name: Install the repository's Rust toolchain
+        run: rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: message-queues
+          save-if: ${{ github.event_name == 'schedule' }}
+
+      - name: Build Pathway from this commit
+        timeout-minutes: 90
+        run: |
+          uv venv --python python3.10 .venv
+          uv pip install --python .venv/bin/python 'maturin>=1.4,<2'
+          source .venv/bin/activate
+          maturin build --locked --profile dev --compatibility linux \
+            --interpreter .venv/bin/python --out dist
+
+      - name: Record tested revision
+        run: echo "Tested commit $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: message-queue-tests
+          path: |
+            dist/pathway-*.whl
+            integration_tests/__init__.py
+            integration_tests/conftest.py
+            integration_tests/kafka/
+          if-no-files-found: error
+          retention-days: 1
+
+  integration:
+    name: message queues
+    needs: [revision, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      COMPOSE_FILE: .github/ci/message-queues/compose.yml
+    steps:
+      # Use the workflow's stack even when the PR predates this workflow.
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/ci/message-queues
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: message-queue-tests
+
+      - name: Run message queue tests
+        env:
+          PATHWAY_LICENSE_KEY: ${{ needs.revision.outputs.trusted == 'true' && secrets.PATHWAY_LICENSE_KEY || '' }}
+        run: |
+          if [[ -n "$PATHWAY_LICENSE_KEY" ]]; then
+            export COMPOSE_FILE="$COMPOSE_FILE:.github/ci/message-queues/compose.licensed.yml"
+            echo "COMPOSE_FILE=$COMPOSE_FILE" >> "$GITHUB_ENV"
+          fi
+          mkdir -p test-results
+          docker compose run --rm --build tests
+
+      - name: Show broker diagnostics
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --tail 100
+
+      - name: Stop brokers and remove volumes
+        if: always()
+        run: docker compose down --volumes --remove-orphans
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: message-queue-results
+          path: test-results/message-queues.xml
+          if-no-files-found: error
+          retention-days: 7
