@@ -32,6 +32,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `pw.io.postgres.read` in `"streaming"` mode no longer keeps PostgreSQL from recycling the write-ahead log while the table is idle and other tables of the database are written.
 - With persistence, input sources such as `pw.io.kafka.read` or `pw.io.fs.read` no longer lose rows when the program stops before its first checkpoint after a failed upload of a snapshot chunk to the persistent storage: until the first checkpoint is completed, a restarted program reads its inputs from the start instead of restoring a partial snapshot.
 - `pw.io.postgres.read` in `"streaming"` mode keeps the row when an `UPDATE` of a table with `REPLICA IDENTITY FULL` leaves its primary key unchanged.
+- Streaming message-queue readers (`pw.io.kafka.read`, `pw.io.redpanda.read`, `pw.io.nats.read`, `pw.io.mqtt.read`, `pw.io.rabbitmq.read`, `pw.io.pulsar.read`) no longer terminate a long-running pipeline after isolated transient read errors accumulate across the run: a successful read now resets the consecutive error counter as intended.
 
 ## [0.35.0] - 2026-12-16
 
