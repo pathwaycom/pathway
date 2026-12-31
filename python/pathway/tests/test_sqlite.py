@@ -1635,7 +1635,15 @@ def _reader_thread_ids() -> set[int]:
         except (FileNotFoundError, ProcessLookupError):  # the thread has finished
             continue
         if name.startswith("pathway:connect"):
-            thread_ids.add(int(task.name))
+            try:
+                stat = (task / "stat").read_text()
+            except (FileNotFoundError, ProcessLookupError):  # the thread has finished
+                continue
+            # Linux may keep a joined thread in /proc briefly while it finishes
+            # exiting in the kernel. PF_EXITING means it cannot run user code.
+            flags = int(stat.rsplit(") ", 1)[1].split()[6])
+            if not flags & 0x00000004:  # PF_EXITING
+                thread_ids.add(int(task.name))
     return thread_ids
 
 
@@ -1645,6 +1653,8 @@ def test_reader_thread_ids_ignore_threads_that_exit_during_enumeration(
     tasks = [pathlib.Path(f"/proc/self/task/{tid}") for tid in (1, 2, 3, 4)]
 
     def read_thread_name(path: pathlib.Path) -> str:
+        if path.name == "stat":
+            return f"{path.parent.name} (pathway:connect) R 0 0 0 0 0 0"
         match path.parent.name:
             case "1":
                 return "pathway:connect"
@@ -1658,6 +1668,24 @@ def test_reader_thread_ids_ignore_threads_that_exit_during_enumeration(
     with monkeypatch.context() as patch:
         patch.setattr(pathlib.Path, "iterdir", lambda _: iter(tasks))
         patch.setattr(pathlib.Path, "read_text", read_thread_name)
+        assert _reader_thread_ids() == {1}
+
+
+def test_reader_thread_ids_exclude_threads_exiting_in_the_kernel(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    tasks = [pathlib.Path(f"/proc/self/task/{tid}") for tid in (1, 2)]
+
+    def read_thread_file(path: pathlib.Path) -> str:
+        if path.name == "comm":
+            return "pathway:connect"
+        # The command field can itself contain a closing parenthesis.
+        flags = 4 if path.parent.name == "2" else 0
+        return f"{path.parent.name} (pathway:connect)) R 0 0 0 0 0 {flags}"
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pathlib.Path, "iterdir", lambda _: iter(tasks))
+        patch.setattr(pathlib.Path, "read_text", read_thread_file)
         assert _reader_thread_ids() == {1}
 
 

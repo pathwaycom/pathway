@@ -9,6 +9,7 @@ import pytest
 
 import pathway as pw
 from pathway.internals import api
+from pathway.tests.utils import only_with_license_key
 
 ERROR = "error"
 
@@ -338,17 +339,21 @@ class _FormattedSchema(pw.Schema):
         lambda tmp_path: pw.io.sqlite.read(
             tmp_path / "db.sqlite", "events", _FormattedSchema
         ),
-        lambda tmp_path: pw.io.deltalake.read(tmp_path, _FormattedSchema),
+        only_with_license_key(
+            lambda tmp_path: pw.io.deltalake.read(tmp_path, _FormattedSchema)
+        ),
         lambda tmp_path: pw.io.debezium.read(
             {"bootstrap.servers": "localhost:9092", "group.id": "group"},
             "events",
             schema=_FormattedSchema,
         ),
-        lambda tmp_path: pw.io.pulsar.read(
-            "pulsar://localhost:6650",
-            "events",
-            format="avro",
-            schema=_FormattedSchema,
+        only_with_license_key(
+            lambda tmp_path: pw.io.pulsar.read(
+                "pulsar://localhost:6650",
+                "events",
+                format="avro",
+                schema=_FormattedSchema,
+            )
         ),
     ],
     ids=["sqlite", "deltalake", "debezium", "pulsar-avro"],

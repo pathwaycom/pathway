@@ -30,6 +30,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `pw.io.mssql.read` reads a `DATETIMEOFFSET` value with a non-zero offset as the instant it denotes. Previously the offset was applied twice, so `03:04:05 +01:00` was read as `01:04:05` UTC instead of `02:04:05` UTC.
 - CSV inputs accept timestamps ending in `Z` or `z` for columns declared as `DateTimeUtc`.
 - `pw.io.postgres.read` in `"streaming"` mode no longer keeps PostgreSQL from recycling the write-ahead log while the table is idle and other tables of the database are written.
+- With persistence, input sources such as `pw.io.kafka.read` or `pw.io.fs.read` no longer lose rows when the program stops before its first checkpoint after a failed upload of a snapshot chunk to the persistent storage: until the first checkpoint is completed, a restarted program reads its inputs from the start instead of restoring a partial snapshot.
 - `pw.io.postgres.read` in `"streaming"` mode keeps the row when an `UPDATE` of a table with `REPLICA IDENTITY FULL` leaves its primary key unchanged.
 
 ## [0.35.0] - 2026-12-16

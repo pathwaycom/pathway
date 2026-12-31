@@ -77,6 +77,9 @@ pub struct InputSnapshotReader {
     backend: Box<dyn PersistenceBackend>,
     threshold_time: TotalFrontier<Timestamp>,
     truncate_at_end: bool,
+    // No checkpoint was ever completed: the snapshot holds nothing to
+    // restore. See `new_without_checkpoint`.
+    has_checkpoint: bool,
 
     obsolete_chunks: Vec<ChunkId>,
     current_chunk_has_data: bool,
@@ -89,6 +92,12 @@ pub struct InputSnapshotReader {
 
 impl ReadInputSnapshot for InputSnapshotReader {
     fn read(&mut self) -> Result<Event, Error> {
+        if !self.has_checkpoint {
+            if self.truncate_at_end {
+                self.remove_all_chunks()?;
+            }
+            return Ok(Event::Finished);
+        }
         let event = self.next_event()?;
         let mut is_finished = if matches!(event, Event::Finished) {
             info!(
@@ -141,6 +150,7 @@ impl InputSnapshotReader {
             backend,
             threshold_time,
             truncate_at_end,
+            has_checkpoint: true,
             reader: None,
             last_frontier: OffsetAntichain::new(),
             chunk_ids,
@@ -149,6 +159,32 @@ impl InputSnapshotReader {
             obsolete_chunks: Vec::new(),
             current_chunk_has_data: false,
         })
+    }
+
+    /// A reader for a snapshot of which no part is covered by a checkpoint:
+    /// it restores nothing, and with `truncate_at_end` removes all chunks.
+    ///
+    /// Without a checkpoint nothing guarantees that the snapshot is complete:
+    /// a chunk whose upload failed may be missing while the later ones are
+    /// stored, and the frontier of a later `AdvanceTime` would then cover rows
+    /// that are not replayed. The chunks are removed so that they aren't
+    /// read before the checkpoints of a later run either.
+    pub fn new_without_checkpoint(
+        backend: Box<dyn PersistenceBackend>,
+        truncate_at_end: bool,
+    ) -> Result<Self, Error> {
+        info!("No checkpoint has been completed, the input snapshot is not restored");
+        let mut reader = Self::new(backend, TotalFrontier::At(Timestamp(0)), truncate_at_end)?;
+        reader.has_checkpoint = false;
+        Ok(reader)
+    }
+
+    fn remove_all_chunks(&mut self) -> Result<(), Error> {
+        for chunk_id in take(&mut self.chunk_ids) {
+            info!("Removing a chunk not covered by any checkpoint: {chunk_id}");
+            self.backend.remove_key(&chunk_id.to_string())?;
+        }
+        Ok(())
     }
 
     fn truncate(&mut self) -> Result<(), Error> {

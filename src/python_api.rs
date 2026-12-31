@@ -135,7 +135,8 @@ use crate::connectors::data_storage::mysql::{MysqlReader, MysqlWriter};
 use crate::connectors::data_storage::nats;
 use crate::connectors::data_storage::pinecone::PineconeWriter;
 use crate::connectors::data_storage::pulsar::{
-    PulsarConnectionFactory, PulsarSchemaProvider, PulsarSubscriptionSpec, SchemaLookupError,
+    explore_schema as explore_pulsar_schema, PulsarConnectionFactory, PulsarSchemaProvider,
+    PulsarSubscriptionSpec, SchemaLookupError,
 };
 use crate::connectors::data_storage::qdrant::QdrantWriteError;
 use crate::connectors::data_storage::scanner::{FilesystemScanner, S3Scanner};
@@ -9939,6 +9940,12 @@ fn explore_schema(
     source_description: &str,
     format: Option<String>,
 ) -> PyResult<Py<PyAny>> {
+    // The engine hands log records to Python on a separate thread. Wait for the
+    // ones logged during the deduction (e.g. a warning about a table without a
+    // primary key), so they reach the Python loggers before this call returns.
+    defer! {
+        log::logger().flush();
+    }
     let deduction_error = |e: &dyn std::fmt::Display| {
         PyValueError::new_err(format!(
             "Failed to deduce the schema of {source_description}: {e}"
@@ -9948,13 +9955,8 @@ fn explore_schema(
         "pulsar" => {
             let topic = data_storage.message_queue_fixed_topic()?;
             let (runtime, client) = data_storage.pulsar_runtime_and_client()?;
-            crate::connectors::data_storage::pulsar::explore_schema(
-                &runtime,
-                &client,
-                &topic,
-                format.as_deref(),
-            )
-            .map_err(|e| deduction_error(&e))?
+            explore_pulsar_schema(&runtime, &client, &topic, format.as_deref())
+                .map_err(|e| deduction_error(&e))?
         }
         "postgres" => {
             let connection_string = data_storage.connection_string()?;

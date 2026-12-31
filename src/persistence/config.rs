@@ -339,7 +339,7 @@ impl PersistenceManagerConfig {
     pub fn create_snapshot_readers(
         &self,
         persistent_id: PersistentId,
-        threshold_time: TotalFrontier<Timestamp>,
+        threshold_time: Option<TotalFrontier<Timestamp>>,
         query_purpose: ReadersQueryPurpose,
     ) -> Result<Vec<Box<dyn ReadInputSnapshot>>, PersistenceBackendError> {
         info!("Using threshold time: {threshold_time:?} to create snapshot readers. Snapshot reading purpose: {query_purpose:?}");
@@ -355,11 +355,13 @@ impl PersistenceManagerConfig {
         } else {
             let backends = self.get_readers_backends(persistent_id, query_purpose)?;
             for backend in backends {
-                let reader = InputSnapshotReader::new(
-                    backend,
-                    threshold_time,
-                    query_purpose.truncate_at_end(),
-                )?;
+                let truncate_at_end = query_purpose.truncate_at_end();
+                let reader = match threshold_time {
+                    Some(threshold_time) => {
+                        InputSnapshotReader::new(backend, threshold_time, truncate_at_end)?
+                    }
+                    None => InputSnapshotReader::new_without_checkpoint(backend, truncate_at_end)?,
+                };
                 result.push(Box::new(reader));
             }
             info!(

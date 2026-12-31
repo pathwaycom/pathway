@@ -18,6 +18,8 @@ from pathway.tests.utils import (
 
 from .utils import KinesisRecord, KinesisTestContext
 
+pytestmark = pytest.mark.usefixtures("requires_license")
+
 
 @pytest.mark.parametrize(
     "scenario",
