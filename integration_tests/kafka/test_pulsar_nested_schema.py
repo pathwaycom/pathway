@@ -24,6 +24,8 @@ from pathway.tests.utils import assert_table_equality_wo_index, run_all
 from .test_pulsar import publish_avro_datums
 from .utils import PULSAR_SERVICE_URI
 
+pytestmark = pytest.mark.usefixtures("requires_license")
+
 INT_ARRAY = np.ndarray[tuple[int], np.dtype[np.int64]]
 FLOAT_ARRAY = np.ndarray[tuple[int, int], np.dtype[np.float64]]
 

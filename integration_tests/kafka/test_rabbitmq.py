@@ -22,6 +22,8 @@ from .utils import (
     RABBITMQ_USER,
 )
 
+pytestmark = pytest.mark.usefixtures("requires_license")
+
 # Not the time a healthy pipeline needs but the bound past which it is declared
 # stuck, so it has to absorb the slowest legitimate cases under CI load:
 # test_rabbitmq_streaming_live sends 10 messages one at a time and each becomes
