@@ -582,7 +582,6 @@ impl Connector {
                     if !sent {
                         break;
                     }
-                    consecutive_errors = 0;
                 }
                 Err(_) if stop_signal.is_stopped() => {
                     // A wait cut short by the stop often ends with an error;
@@ -614,6 +613,7 @@ impl Connector {
             }
 
             if !is_read_error {
+                consecutive_errors = 0;
                 error_backoff = RetryConfig::default();
             }
 

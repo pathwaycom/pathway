@@ -269,3 +269,81 @@ fn test_engine_thread_is_woken_once_the_rows_are_in_the_channel() {
     release.send(()).unwrap();
     connector.join().unwrap();
 }
+
+/// A reader that alternates isolated transient errors with `ReadResult::Data`:
+/// total errors exceed `max_allowed_consecutive_errors`, but no two errors are
+/// consecutive.
+struct TransientErrorReader {
+    step: usize,
+    max_consecutive_errors: usize,
+}
+
+impl Reader for TransientErrorReader {
+    fn read(&mut self) -> Result<ReadResult, ReadError> {
+        let step = self.step;
+        self.step += 1;
+        match step {
+            0 | 2 | 4 => Err(ReadError::Io(std::io::Error::other("transient"))),
+            1 | 3 | 5 => Ok(ReadResult::Data(
+                ReaderContext::from_raw_bytes(
+                    DataEventType::Insert,
+                    format!("msg_{step}").into_bytes(),
+                ),
+                (
+                    OffsetKey::Empty,
+                    OffsetValue::KafkaOffset(i64::try_from(step).unwrap()),
+                ),
+            )),
+            _ => Ok(ReadResult::Finished),
+        }
+    }
+
+    fn seek(&mut self, _frontier: &OffsetAntichain) -> Result<(), ReadError> {
+        Ok(())
+    }
+
+    fn max_allowed_consecutive_errors(&self) -> usize {
+        self.max_consecutive_errors
+    }
+
+    fn short_description(&self) -> Cow<'static, str> {
+        "TransientErrorReader".into()
+    }
+
+    fn storage_type(&self) -> StorageType {
+        StorageType::Kafka
+    }
+}
+
+#[test]
+fn test_data_reads_reset_consecutive_error_count() {
+    let mut reader = TransientErrorReader {
+        step: 0,
+        max_consecutive_errors: 1,
+    };
+    let mut parser = IdentityParser::new(
+        &["data".to_string()],
+        false,
+        None,
+        KeyGenerationPolicy::PreferMessageKey,
+        SessionType::Native,
+    );
+    let (sender, receiver) = crossbeam_channel::unbounded();
+    let wakeup = wakeup::for_current_thread();
+    let reporter = PanicErrorReporter::default();
+
+    Connector::read_realtime_updates(
+        &mut reader,
+        &mut parser,
+        &sender,
+        &wakeup,
+        &reporter,
+        None,
+        &StopSignal::default(),
+    );
+    drop(sender);
+
+    let entries: Vec<Entry> = receiver.iter().collect();
+    let rows = flatten(&entries);
+    assert_eq!(rows, vec![(1, 1), (1, 3), (1, 5)]);
+}
