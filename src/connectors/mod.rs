@@ -614,6 +614,7 @@ impl Connector {
             }
 
             if !is_read_error {
+                consecutive_errors = 0;
                 error_backoff = RetryConfig::default();
             }
 

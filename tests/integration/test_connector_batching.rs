@@ -1,7 +1,10 @@
 // Copyright © 2026 Pathway
 
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,6 +14,7 @@ use pathway_engine::connectors::data_storage::{
 };
 use pathway_engine::connectors::wakeup;
 use pathway_engine::connectors::{Connector, Entry, OffsetKey, OffsetValue, SessionType};
+use pathway_engine::engine::{report_error::ReportError, Error};
 use pathway_engine::persistence::frontier::OffsetAntichain;
 
 use crate::helpers::PanicErrorReporter;
@@ -122,6 +126,73 @@ fn flatten(entries: &[Entry]) -> Vec<(usize, i64)> {
         }
     }
     rows
+}
+
+struct IntermittentErrorReader {
+    step: usize,
+}
+
+impl Reader for IntermittentErrorReader {
+    fn read(&mut self) -> Result<ReadResult, ReadError> {
+        let result = match self.step {
+            0 | 2 => Err(ReadError::InvalidSpecialValue("transient".into())),
+            1 => Ok(ReadResult::Data(
+                ReaderContext::from_raw_bytes(DataEventType::Insert, b"message".to_vec()),
+                (OffsetKey::Empty, OffsetValue::KafkaOffset(0)),
+            )),
+            _ => Ok(ReadResult::Finished),
+        };
+        self.step += 1;
+        result
+    }
+
+    fn seek(&mut self, _frontier: &OffsetAntichain) -> Result<(), ReadError> {
+        Ok(())
+    }
+
+    fn storage_type(&self) -> StorageType {
+        StorageType::Kafka
+    }
+
+    fn max_allowed_consecutive_errors(&self) -> usize {
+        1
+    }
+}
+
+struct CountingErrorReporter(Arc<AtomicUsize>);
+
+impl ReportError for CountingErrorReporter {
+    fn report(&self, _error: Error) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn test_successful_data_read_resets_consecutive_error_count() {
+    let mut reader = IntermittentErrorReader { step: 0 };
+    let mut parser = IdentityParser::new(
+        &["data".to_string()],
+        false,
+        None,
+        KeyGenerationPolicy::PreferMessageKey,
+        SessionType::Native,
+    );
+    let (sender, _receiver) = crossbeam_channel::unbounded();
+    let wakeup = wakeup::for_current_thread();
+    let errors = Arc::new(AtomicUsize::new(0));
+    let reporter = CountingErrorReporter(errors.clone());
+
+    Connector::read_realtime_updates(
+        &mut reader,
+        &mut parser,
+        &sender,
+        &wakeup,
+        &reporter,
+        None,
+        &StopSignal::default(),
+    );
+
+    assert_eq!(errors.load(Ordering::SeqCst), 0);
 }
 
 #[test]
