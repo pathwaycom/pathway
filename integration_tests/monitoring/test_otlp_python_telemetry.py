@@ -51,6 +51,8 @@ from pathway.internals.config import local_pathway_config
 
 from .test_otlp import tls_credentials
 
+pytestmark = pytest.mark.requires_license
+
 LOGGER_NAME = "pathway_test.telemetry"
 RESOURCE_KEYS = {
     "service.name",

@@ -41,6 +41,7 @@ TEST_FILE_CONNECTION_PATH = os.path.join(
 )
 
 
+@pytest.mark.external_service
 @pytest.mark.parametrize("gcp_job_name", [None, "pw-custom"])
 @pytest.mark.parametrize("env_vars", [None, {"''": "\"''''\"\""}, {"KEY": "VALUE"}])
 def test_airbyte_remote_run(gcp_job_name, env_vars, tmp_path, credentials_dir):

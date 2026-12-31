@@ -1,0 +1,92 @@
+name: Integration Tests / light nightly
+run-name: Integration Tests / light nightly — ${{ github.event_name == 'schedule' && 'daily' || format('PR {0}', github.event.pull_request.number || inputs.pr) }}
+
+on:
+  # Temporary trigger for validation. Remove before merging.
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '43 3 * * *'
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Open pull request number (including forks)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: light-nightly-${{ github.event.pull_request.number || inputs.pr || 'daily' }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-integration-tests.yml
+    with:
+      pr: ${{ format('{0}', github.event.pull_request.number || inputs.pr || '') }}
+      artifact: light-nightly-tests
+      test-paths: |
+        integration_tests/monitoring/
+        integration_tests/stdlib/
+        integration_tests/iceberg/
+        integration_tests/airbyte/
+
+  integration:
+    name: light nightly / ${{ matrix.suite }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [monitoring, stdlib, iceberg, airbyte]
+    env:
+      COMPOSE_FILE: .github/ci/light-nightly/compose.yml
+      SUITE: ${{ matrix.suite }}
+    steps:
+      # Use the workflow revision's stack even when testing a fork.
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/ci/light-nightly
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: light-nightly-tests
+
+      - name: Run integration tests
+        id: tests
+        env:
+          PATHWAY_LICENSE_KEY: >-
+            ${{ needs.build.outputs.trusted == 'true' &&
+                (matrix.suite == 'monitoring' || matrix.suite == 'iceberg') &&
+                secrets.PATHWAY_LICENSE_KEY || '' }}
+        run: |
+          if [[ "$SUITE" == iceberg && -z "$PATHWAY_LICENSE_KEY" ]]; then
+            echo "Skipped Iceberg because no Pathway license is available." >> "$GITHUB_STEP_SUMMARY"
+            echo "skipped=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p test-results
+          docker compose run --rm --build "$SUITE"
+
+      - name: Show service diagnostics
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --tail 100
+
+      - name: Stop services and remove volumes
+        if: always()
+        run: docker compose down --volumes --remove-orphans
+
+      - uses: actions/upload-artifact@v6
+        if: always() && steps.tests.outputs.skipped != 'true'
+        with:
+          name: light-nightly-${{ matrix.suite }}-results
+          path: test-results/${{ matrix.suite }}.xml
+          if-no-files-found: error
+          retention-days: 7

@@ -1,0 +1,90 @@
+x-tests: &tests
+  build: &build
+    context: ../../../dist
+    dockerfile: ../.github/ci/light-nightly/Dockerfile
+    target: core
+  volumes:
+    - ../../../integration_tests:/tests/integration_tests:ro
+    - ../../../test-results:/test-results
+  entrypoint: >-
+    python -m pytest -v -ra --dist worksteal -n 2 --timeout=900 --integration-light
+
+networks:
+  local:
+    internal: true
+
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.21.0
+    networks: [local]
+    environment:
+      QDRANT__TELEMETRY_DISABLED: "true"
+    healthcheck:
+      test: ["CMD", "bash", "-c", ":> /dev/tcp/127.0.0.1/6334"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  stdlib:
+    <<: *tests
+    networks: [local]
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    command: --junitxml=/test-results/stdlib.xml integration_tests/stdlib
+
+  airbyte:
+    <<: *tests
+    command: --junitxml=/test-results/airbyte.xml integration_tests/airbyte
+
+  monitoring:
+    <<: *tests
+    environment:
+      - PATHWAY_LICENSE_KEY
+    command: --junitxml=/test-results/monitoring.xml integration_tests/monitoring
+
+  postgres:
+    image: postgres:15
+    networks: [local]
+    environment:
+      POSTGRES_DB: catalog
+      POSTGRES_USER: iceberg
+      POSTGRES_PASSWORD: iceberg
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "iceberg", "-d", "catalog"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  catalog:
+    image: tabulario/iceberg-rest@sha256:3b7d31bdfec626b68e97531c9778a1b9119659e456fe28545a49f6aa6a9ce472
+    networks: [local]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # A JDBC metastore supports parallel commits from both pytest workers.
+      CATALOG_CATALOG__IMPL: org.apache.iceberg.jdbc.JdbcCatalog
+      CATALOG_URI: jdbc:postgresql://postgres:5432/catalog
+      CATALOG_JDBC_USER: iceberg
+      CATALOG_JDBC_PASSWORD: iceberg
+    healthcheck:
+      test: ["CMD", "bash", "-c", ":> /dev/tcp/127.0.0.1/8181"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  iceberg:
+    <<: *tests
+    build:
+      <<: *build
+      target: iceberg
+    networks: [local, default]
+    depends_on:
+      catalog:
+        condition: service_healthy
+    environment:
+      - PATHWAY_LICENSE_KEY
+      - ICEBERG_CATALOG_URI=http://catalog:8181
+      - AWS_EC2_METADATA_DISABLED=true
+    command: --junitxml=/test-results/iceberg.xml integration_tests/iceberg

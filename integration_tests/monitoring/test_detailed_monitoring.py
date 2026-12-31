@@ -9,23 +9,26 @@ import requests
 
 import pathway as pw
 from pathway.internals import api
+from pathway.internals.config import local_pathway_config
 from pathway.tests.utils import run_all
 
 
 def test_detailed_monitoring_insufficient_license(tmp_path: pathlib.Path):
-    pw.set_license_key(None)
-    pw.set_monitoring_config(
-        detailed_metrics_dir=tmp_path / "metrics",
-    )
-    with pytest.raises(
-        api.EngineError,
-        match=re.escape(
-            'the feature(s) you used ["MONITORING"] require a Pathway license key, which is free.'
-        ),
-    ):
-        run_all()
+    with local_pathway_config() as config:
+        config.license_key = None
+        pw.set_monitoring_config(
+            detailed_metrics_dir=tmp_path / "metrics",
+        )
+        with pytest.raises(
+            api.EngineError,
+            match=re.escape(
+                'the feature(s) you used ["MONITORING"] require a Pathway license key, which is free.'
+            ),
+        ):
+            run_all()
 
 
+@pytest.mark.requires_license
 def test_monitoring_license_detailed_metrics_created(
     tmp_path: pathlib.Path, monkeypatch
 ):

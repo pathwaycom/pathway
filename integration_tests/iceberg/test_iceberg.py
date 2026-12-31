@@ -1,4 +1,5 @@
 import datetime
+import functools
 import json
 import multiprocessing
 import os
@@ -12,7 +13,6 @@ import pandas as pd
 import pytest
 from dateutil import tz
 from pyiceberg.catalog import load_catalog
-from pyiceberg.catalog.glue import GlueCatalog
 from pyiceberg.exceptions import (
     NamespaceAlreadyExistsError,
     ServerError,
@@ -81,10 +81,29 @@ INPUT_CONTENTS = {
 }
 
 
-GLUE_CATALOG = GlueCatalog(
-    name="default",
-    **{"glue.region": "eu-central-1"},
+@functools.cache
+def _glue_catalog():
+    from pyiceberg.catalog.glue import GlueCatalog
+
+    return GlueCatalog(name="default", **{"glue.region": "eu-central-1"})
+
+
+@pytest.fixture(
+    params=[
+        LOCAL_BACKEND_NAME,
+        pytest.param(GLUE_BACKEND_NAME, marks=pytest.mark.external_service),
+    ]
 )
+def backend(request: pytest.FixtureRequest) -> str:
+    return request.param
+
+
+@pytest.fixture
+def full_s3_path(backend: str, request: pytest.FixtureRequest) -> str | None:
+    # The s3_path fixture contacts AWS during teardown, even for an empty prefix.
+    if backend == LOCAL_BACKEND_NAME:
+        return None
+    return f"s3://aws-integrationtest/{request.getfixturevalue('s3_path')}"
 
 
 def _get_pandas_table(backend: str, table_name: str) -> pd.DataFrame:
@@ -95,7 +114,7 @@ def _get_pandas_table(backend: str, table_name: str) -> pd.DataFrame:
         )
         iceberg_table = _retry_catalog_op(lambda: catalog.load_table(table_name))
     elif backend == GLUE_BACKEND_NAME:
-        iceberg_table = GLUE_CATALOG.load_table(table_name)
+        iceberg_table = _glue_catalog().load_table(table_name)
     else:
         raise ValueError(f"unknown backend: '{backend}'")
 
@@ -130,12 +149,10 @@ class IcebergEntriesCountChecker:
             return f"Failed to read the table. Exception: {e}"
 
 
-@pytest.mark.parametrize("backend", [LOCAL_BACKEND_NAME, GLUE_BACKEND_NAME])
-def test_iceberg_read_after_write(backend, tmp_path, s3_path):
+def test_iceberg_read_after_write(backend, tmp_path, full_s3_path):
     input_path = tmp_path / "input.txt"
     output_path = tmp_path / "output.txt"
     pstorage_path = tmp_path / "pstorage"
-    full_s3_path = f"s3://aws-integrationtest/{s3_path}"
     table_name = uuid.uuid4().hex
     namespace = uuid.uuid4().hex
 
@@ -190,10 +207,8 @@ def test_iceberg_read_after_write(backend, tmp_path, s3_path):
         run_single_iteration(seq_number)
 
 
-@pytest.mark.parametrize("backend", [LOCAL_BACKEND_NAME, GLUE_BACKEND_NAME])
-def test_iceberg_several_runs(backend, tmp_path, s3_path):
+def test_iceberg_several_runs(backend, tmp_path, full_s3_path):
     input_path = tmp_path / "input.txt"
-    full_s3_path = f"s3://aws-integrationtest/{s3_path}"
     table_name = uuid.uuid4().hex
     namespace = uuid.uuid4().hex
     all_ids = set()
@@ -237,11 +252,9 @@ def test_iceberg_several_runs(backend, tmp_path, s3_path):
         run_single_iteration(seq_number)
 
 
-@pytest.mark.parametrize("backend", [LOCAL_BACKEND_NAME, GLUE_BACKEND_NAME])
-def test_iceberg_streaming(backend, tmp_path, s3_path):
+def test_iceberg_streaming(backend, tmp_path, full_s3_path):
     inputs_path = tmp_path / "inputs"
     output_path = tmp_path / "output.jsonl"
-    full_s3_path = f"s3://aws-integrationtest/{s3_path}"
     inputs_path.mkdir()
     table_name = uuid.uuid4().hex
     namespace = uuid.uuid4().hex
@@ -306,11 +319,9 @@ def test_iceberg_streaming(backend, tmp_path, s3_path):
     assert len(set(pandas_table["time"])) == len(INPUT_CONTENTS)
 
 
-@pytest.mark.parametrize("backend", [LOCAL_BACKEND_NAME, GLUE_BACKEND_NAME])
-def test_py_object_wrapper_in_iceberg(backend, tmp_path, s3_path):
+def test_py_object_wrapper_in_iceberg(backend, tmp_path, full_s3_path):
     input_path = tmp_path / "input.jsonl"
     output_path = tmp_path / "output.jsonl"
-    full_s3_path = f"s3://aws-integrationtest/{s3_path}"
     table_name = uuid.uuid4().hex
     namespace = uuid.uuid4().hex
     input_path.write_text("test")
@@ -353,10 +364,8 @@ def test_py_object_wrapper_in_iceberg(backend, tmp_path, s3_path):
         assert data["len"] == 4
 
 
-@pytest.mark.parametrize("backend", [LOCAL_BACKEND_NAME, GLUE_BACKEND_NAME])
-def test_iceberg_different_types_serialization(backend, tmp_path, s3_path):
+def test_iceberg_different_types_serialization(backend, tmp_path, full_s3_path):
     input_path = tmp_path / "input.jsonl"
-    full_s3_path = f"s3://aws-integrationtest/{s3_path}"
     table_name = uuid.uuid4().hex
     namespace = uuid.uuid4().hex
     input_path.write_text("test")
@@ -433,8 +442,7 @@ def test_iceberg_different_types_serialization(backend, tmp_path, s3_path):
     assert checker.n_processed_rows == 1
 
 
-@pytest.mark.parametrize("backend", [LOCAL_BACKEND_NAME, GLUE_BACKEND_NAME])
-def test_iceberg_static_read_empty_table(backend, tmp_path, s3_path):
+def test_iceberg_static_read_empty_table(backend, tmp_path, full_s3_path):
     """A static-mode read on a freshly created (empty) Iceberg table must
     finish promptly with zero rows. The docs say static mode "will only
     consider the available data and ingest all of it in one commit"; for an
@@ -442,7 +450,6 @@ def test_iceberg_static_read_empty_table(backend, tmp_path, s3_path):
     """
     input_path = tmp_path / "input.txt"
     output_path = tmp_path / "output.jsonl"
-    full_s3_path = f"s3://aws-integrationtest/{s3_path}"
     table_name = uuid.uuid4().hex
     namespace = uuid.uuid4().hex
 
@@ -504,15 +511,14 @@ def _count_iceberg_snapshots(backend: str, qualified_name: str) -> int:
         )
         iceberg_table = _retry_catalog_op(lambda: catalog.load_table(qualified_name))
     elif backend == GLUE_BACKEND_NAME:
-        iceberg_table = GLUE_CATALOG.load_table(qualified_name)
+        iceberg_table = _glue_catalog().load_table(qualified_name)
     else:
         raise ValueError(f"unknown backend: '{backend}'")
     return len(iceberg_table.metadata.snapshots)
 
 
-@pytest.mark.parametrize("backend", [LOCAL_BACKEND_NAME, GLUE_BACKEND_NAME])
 def test_iceberg_min_commit_frequency_rate_limits_after_first_window(
-    backend, tmp_path, s3_path
+    backend, tmp_path, full_s3_path
 ):
     """The docstring states min_commit_frequency is "the minimum time
     interval between two data commits in storage". It must therefore
@@ -525,7 +531,6 @@ def test_iceberg_min_commit_frequency_rate_limits_after_first_window(
     inputs_dir = tmp_path / "inputs"
     output_path = tmp_path / "output.jsonl"
     inputs_dir.mkdir()
-    full_s3_path = f"s3://aws-integrationtest/{s3_path}"
     table_name = uuid.uuid4().hex
     namespace = uuid.uuid4().hex
 

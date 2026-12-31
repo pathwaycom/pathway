@@ -20,6 +20,8 @@ from opentelemetry.proto.collector.metrics.v1 import (
 import pathway as pw
 from pathway.internals.config import local_pathway_config
 
+pytestmark = pytest.mark.requires_license
+
 
 class MetricsCollector(metrics_grpc.MetricsServiceServicer):
     def __init__(self, reject_first):
